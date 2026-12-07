@@ -45,19 +45,25 @@ function M.wrap(text, width)
 	return out
 end
 
-function M.anchor_key(c)
+local function anchor_key(c)
 	return table.concat({ c.commit or "", c.path or "", c.start_line and (c.side or "new") or "", c.start_line or "", c.end_line or "" }, "|")
 end
 
--- ctx: { comments, remote, delivered = {id}, posted = {id = {published}}, mr }
+-- ctx: { comments (oldest first), parents = {reply id = thread's first id}, remote,
+--        delivered = {id}, posted = {id = {published}}, linked, mr }
+-- A comment starts its own thread unless it is a recorded reply (`a`), or an agent's: agents
+-- answer with `tuicr review add` at the same spot, so theirs joins the latest thread there.
 function M.build(ctx)
-	local list, by = {}, {}
+	local list, by_id, at = {}, {}, {}
 	for _, c in ipairs(ctx.comments) do
-		local key = M.anchor_key(c)
-		local t = by[key]
+		local key = anchor_key(c)
+		local t = by_id[(ctx.parents or {})[c.id]]
+		if not t and is_agent(c.author) and at[key] then
+			t = at[key][#at[key]]
+		end
 		if not t then
 			t = {
-				key = key,
+				key = "t:" .. c.id,
 				path = c.path,
 				side = c.start_line and (c.side or "new") or nil,
 				start_line = c.start_line,
@@ -65,9 +71,11 @@ function M.build(ctx)
 				commit = c.commit,
 				notes = {},
 			}
-			by[key] = t
+			at[key] = at[key] or {}
+			table.insert(at[key], t)
 			table.insert(list, t)
 		end
+		by_id[c.id] = t
 		local note = { id = c.id, body = c.content, time = c.created_at, tags = {} }
 		if is_agent(c.author) then
 			note.kind, note.author = "agent", (c.author or ""):gsub("^agent:%s*", "")

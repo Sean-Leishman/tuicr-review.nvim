@@ -445,6 +445,7 @@ local function render()
 		remote = S.remote,
 		delivered = S.delivered,
 		posted = S.gl.posted,
+		parents = S.parents,
 		linked = S.linked,
 		mr = S.mr,
 	})
@@ -594,6 +595,7 @@ local function refresh(with_remote)
 			return (a.created_at or "") < (b.created_at or "")
 		end)
 		S.meta = session.meta(S.session)
+		S.parents = session.parents(S.session)
 		for _, c in ipairs(list) do
 			c.commit = S.meta.commit[c.id]
 		end
@@ -976,6 +978,7 @@ start = function(root, base, used, mr)
 		meta = session.meta(path),
 		folded = {},
 		linked = {},
+		parents = {},
 		active = {},
 		gl = gl,
 		mr = mr,
@@ -1174,6 +1177,9 @@ local function add(target, text)
 			return notify("tuicr: " .. aerr, vim.log.levels.ERROR)
 		end
 		local okj, c = pcall(vim.json.decode, out)
+		if target.parent and okj and c.id then
+			session.set_parent(path, c.id, target.parent)
+		end
 		if target.commit and okj and c.id then
 			local _, cerr = session.set_commit(path, c.id, target.commit)
 			if cerr then
@@ -1316,7 +1322,8 @@ local function reply_to(t)
 			end
 			return refresh(true)
 		end
-		add({ file = t.path, line = t.start_line, end_line = t.end_line, side = t.side, commit = t.commit }, text)
+		local first = t.key:match("^t:(.+)") -- local threads are keyed by their first comment
+		add({ file = t.path, line = t.start_line, end_line = t.end_line, side = t.side, commit = t.commit, parent = first }, text)
 	end)
 end
 
@@ -1681,29 +1688,29 @@ function M.publish()
 	end
 	-- A reply of yours goes into the discussion its thread already has on GitLab; replies in a
 	-- thread not on GitLab yet go up with its first comment, as one note.
-	local discussion = {}
+	local thread_of = {}
 	for _, t in ipairs(S.threads) do
-		if t.id and not t.remote then
+		if not t.remote then
 			for _, n in ipairs(t.notes) do
 				if n.id then
-					discussion[n.id] = t.id
+					thread_of[n.id] = t
 				end
 			end
 		end
 	end
 	local first_of, grouped = {}, {}
 	for _, c in ipairs(pending) do
-		local key = threads.anchor_key(c)
-		if discussion[c.id] then
-			c.reply_to = discussion[c.id]
+		local t = thread_of[c.id] or { key = c.id }
+		if t.id then
+			c.reply_to = t.id
 			table.insert(grouped, c)
-		elseif first_of[key] then
-			local head = first_of[key]
+		elseif first_of[t.key] then
+			local head = first_of[t.key]
 			head.content = head.content .. "\n\n" .. c.content
 			table.insert(head.also, c.id)
 		else
 			c.also = {}
-			first_of[key] = c
+			first_of[t.key] = c
 			table.insert(grouped, c)
 		end
 	end

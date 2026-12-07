@@ -154,6 +154,28 @@ function M.set_commit(path, id, sha)
 	)
 end
 
+-- Which thread a reply belongs to ({ [reply id] = id of the thread's first comment }), kept
+-- beside the session: tuicr's comments have no parent.
+local function parents_path(path)
+	return (path:gsub("%.json$", "")) .. ".threads.json"
+end
+
+function M.parents(path)
+	local f = io.open(parents_path(path))
+	if not f then
+		return {}
+	end
+	local ok, v = pcall(vim.json.decode, f:read("*a"))
+	f:close()
+	return ok and type(v) == "table" and v or {}
+end
+
+function M.set_parent(path, id, parent)
+	local all = M.parents(path)
+	all[id] = parent
+	write_atomic(parents_path(path), vim.json.encode(all))
+end
+
 local function call(args, cb)
 	vim.system(vim.list_extend({ tuicr(), "review" }, args), { text = true }, function(r)
 		vim.schedule(function()
