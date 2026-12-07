@@ -1839,17 +1839,67 @@ end
 
 ------------------------------------------------------------------------------- comments
 
-local function input(title, on_submit, initial)
+-- Write lines of { text, hl } chunks (as threads.lines makes) into a buffer as real text.
+local function write_chunks(buf, lines)
+	local text, marks = {}, {}
+	for row, chunks in ipairs(lines) do
+		local line = ""
+		for _, ch in ipairs(chunks) do
+			table.insert(marks, { row - 1, #line, #line + #ch[1], type(ch[2]) == "table" and ch[2] or { ch[2] } })
+			line = line .. ch[1]
+		end
+		text[row] = line
+	end
+	vim.bo[buf].modifiable = true
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, text)
+	vim.bo[buf].modifiable = false
+	vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+	for _, m in ipairs(marks) do
+		for k, g in ipairs(m[4]) do
+			pcall(vim.api.nvim_buf_set_extmark, buf, ns, m[1], m[2], { end_col = m[3], hl_group = g, priority = 100 + k })
+		end
+	end
+	return #text
+end
+
+-- thread: show it above the box (read-only, newest at the bottom), so a reply or an edit
+-- can be written with what was said in view; the box would otherwise cover it.
+local function input(title, on_submit, initial, thread)
 	local buf = vim.api.nvim_create_buf(false, true)
 	vim.bo[buf].buftype = "acwrite"
 	vim.bo[buf].bufhidden = "wipe"
 	vim.bo[buf].filetype = "markdown"
 	vim.api.nvim_buf_set_name(buf, "review-comment://" .. buf)
 	local width = math.min(90, vim.o.columns - 6)
+	local place = { relative = "cursor", row = 1, col = 0 }
+	local context
+	if thread then
+		local cbuf = vim.api.nvim_create_buf(false, true)
+		vim.bo[cbuf].bufhidden = "wipe"
+		local rows = write_chunks(cbuf, (threads.lines(thread, width - 2, false, { base = project_url() })))
+		local height = math.max(1, math.min(rows, math.floor(vim.o.lines * 0.45)))
+		local top = math.max(0, math.floor((vim.o.lines - height - 12) / 2))
+		local col = math.floor((vim.o.columns - width) / 2)
+		context = vim.api.nvim_open_win(cbuf, false, {
+			relative = "editor",
+			row = top,
+			col = col,
+			width = width,
+			height = height,
+			style = "minimal",
+			border = "rounded",
+			title = " thread ",
+			focusable = false,
+		})
+		vim.wo[context].winhighlight = FLOAT_WINHL
+		vim.api.nvim_win_set_cursor(context, { rows, 0 }) -- newest at the bottom
+		place = { relative = "editor", row = top + height + 2, col = col }
+	end
 	local win = vim.api.nvim_open_win(buf, true, {
-		relative = "cursor",
-		row = 1,
-		col = 0,
+		style = "minimal", -- none of the review window's gutter or ~ markers
+		relative = place.relative,
+		row = place.row,
+		col = place.col,
 		width = width,
 		height = 6,
 		border = "rounded",
@@ -1860,6 +1910,17 @@ local function input(title, on_submit, initial)
 	if initial then
 		vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(initial, "\n", { plain = true }))
 		vim.bo[buf].modified = false
+	end
+	if context then
+		vim.api.nvim_create_autocmd("WinClosed", {
+			pattern = tostring(win),
+			once = true,
+			callback = function()
+				if vim.api.nvim_win_is_valid(context) then
+					vim.api.nvim_win_close(context, true)
+				end
+			end,
+		})
 	end
 	vim.wo[win].wrap = true
 	vim.wo[win].number, vim.wo[win].relativenumber, vim.wo[win].signcolumn = false, false, "no"
@@ -2100,7 +2161,7 @@ local function reply_to(t)
 	if t.draft then
 		return notify("A GitLab draft: publish it first, or edit it in GitLab")
 	end
-	input("reply: " .. threads.summary(t), function(text)
+	input("reply", function(text)
 		if t.id then -- a GitLab thread, or your comment published as one
 			local _, err = gitlab.reply(S.root, S.mr, t.id, text)
 			if err then
@@ -2110,7 +2171,7 @@ local function reply_to(t)
 		end
 		local first = t.key:match("^t:(.+)") -- local threads are keyed by their first comment
 		add({ file = t.path, line = t.start_line, end_line = t.end_line, side = t.side, commit = t.commit, parent = first }, text)
-	end)
+	end, nil, t)
 end
 
 -- GitLab threads resolve on GitLab; a thread only you and the agent see is marked resolved
@@ -2203,7 +2264,7 @@ function M.edit()
 	local function go(item)
 		input("edit", function(text)
 			edit_note(item, text)
-		end, item.note.body)
+		end, item.note.body, item.thread)
 	end
 	if #items == 0 then
 		return notify("None of your comments here")
@@ -2321,26 +2382,9 @@ draw_view = function()
 	end
 	local width = vim.api.nvim_win_get_width(view.win) - 2
 	local lines, owner = threads.lines(t, width, false, { base = project_url() })
-	local text, marks = {}, {}
-	for row, chunks in ipairs(lines) do
-		local line = ""
-		for _, ch in ipairs(chunks) do
-			table.insert(marks, { row - 1, #line, #line + #ch[1], type(ch[2]) == "table" and ch[2] or { ch[2] } })
-			line = line .. ch[1]
-		end
-		text[row] = line
-	end
-	vim.bo[view.buf].modifiable = true
-	vim.api.nvim_buf_set_lines(view.buf, 0, -1, false, text)
-	vim.bo[view.buf].modifiable = false
-	vim.api.nvim_buf_clear_namespace(view.buf, ns, 0, -1)
-	for _, m in ipairs(marks) do
-		for k, g in ipairs(m[4]) do
-			pcall(vim.api.nvim_buf_set_extmark, view.buf, ns, m[1], m[2], { end_col = m[3], hl_group = g, priority = 100 + k })
-		end
-	end
+	local rows = write_chunks(view.buf, lines)
 	view.owner = owner
-	vim.api.nvim_win_set_height(view.win, math.max(3, math.min(#text, vim.o.lines - 8)))
+	vim.api.nvim_win_set_height(view.win, math.max(3, math.min(rows, vim.o.lines - 8)))
 end
 
 local function note_here()
@@ -2418,7 +2462,7 @@ function M.open_thread(t)
 		end
 		input("edit", function(text)
 			edit_note({ note = n, thread = th }, text)
-		end, n.body)
+		end, n.body, th)
 	end)
 	map(k.delete, function()
 		local th, n = note_here()
