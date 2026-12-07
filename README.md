@@ -154,6 +154,5 @@ Run it after upgrading tuicr or Neovim.
   checkout cannot be reviewed that way (its commits can, one at a time).
 - The prompt `tuicr-popup` builds gives line numbers without saying which commit a
   commit-view comment was made on.
-- GitLab calls are synchronous (a short pause when opening an MR or publishing), only the
-  first 100 discussions load, and the GitLab side is tested against `test/fake-glab`, not yet
-  against a real server.
+- GitLab calls are synchronous (a short pause when opening an MR or publishing), and only
+  the first 100 discussions load.
