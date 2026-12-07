@@ -171,7 +171,7 @@ pick = "second point"
 vim.api.nvim_feedkeys("x", "x", false)
 wait(function()
 	local text = virt_text(fbuf)
-	return text:find("[you resolved]", 1, true) and text:find("▸ second", 1, true)
+	return text:find("▸ [you resolved] L5  second", 1, true) ~= nil
 end, "x resolves a local thread, which folds")
 vim.api.nvim_feedkeys("x", "x", false)
 wait(function()

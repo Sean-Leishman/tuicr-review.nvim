@@ -34,7 +34,8 @@ M.config = {
 		resolve = "x",
 		react = ";r", -- GitLab threads
 		upvote = ";+", -- the MR
-		fold = "za",
+		fold = "o", -- the thread here, or the code fold when there is none
+		fold_all = "O",
 		next_comment = "m",
 		prev_comment = "M",
 		next_file = "}",
@@ -113,21 +114,44 @@ local function stacked()
 	return S.layout == "stacked"
 end
 
--- The bar for the line the status column is drawing.
-function M.bar()
-	if vim.v.virtnum ~= 0 or not S or not S.bars then
+-- The diff bar and comment marker for the line the status column is drawing.
+local function column(which)
+	if vim.v.virtnum ~= 0 or not S or not S[which] then
 		return " "
 	end
 	-- the status column is drawn with its window current
-	local rows = S.bars[vim.api.nvim_win_get_buf(vim.g.statusline_winid or vim.api.nvim_get_current_win())]
+	local rows = S[which][vim.api.nvim_win_get_buf(vim.g.statusline_winid or vim.api.nvim_get_current_win())]
 	local mark = rows and rows[vim.v.lnum]
-	return mark and ("%#" .. mark[2] .. "#" .. mark[1] .. "%*") or " "
+	local hl = type(mark and mark[2]) == "table" and mark[2][1] or (mark and mark[2])
+	return mark and ("%#" .. hl .. "#" .. mark[1] .. "%*") or " "
 end
 
-local function set_bar(buf, row, glyph, hl, over)
+function M.bar()
+	return column("bars")
+end
+
+function M.marker()
+	return column("markers")
+end
+
+-- An author's initial for the marker column ("@Sean-Leishman (you)" -> S).
+local function initial(name)
+	return ((name or "?"):gsub("^@", ""):match("[%w]") or "?"):upper()
+end
+
+local function set_bar(buf, row, glyph, hl)
 	S.bars[buf] = S.bars[buf] or {}
-	if over or not S.bars[buf][row] then
-		S.bars[buf][row] = { glyph, hl }
+	S.bars[buf][row] = S.bars[buf][row] or { glyph, hl }
+end
+
+-- Mark the line a thread hangs from; a second thread there shows as a count.
+local function set_marker(buf, row, t)
+	S.markers[buf] = S.markers[buf] or {}
+	local m = S.markers[buf][row]
+	if m then
+		S.markers[buf][row] = { tostring(math.min(9, (tonumber(m[1]) or 1) + 1)), "ReviewMeta" }
+	else
+		S.markers[buf][row] = { initial(t.notes[1].author), { threads.author_hl(t.notes[1]), "ReviewBold" } }
 	end
 end
 
@@ -308,9 +332,7 @@ local function draw(buf, list, width)
 		if t.start_line then
 			local first = math.min(t.start_line, n) - 1
 			local last = math.min(t.end_line or t.start_line, n) - 1
-			for row = first, last do
-				set_bar(buf, row + 1, "┃", "ReviewSign", true)
-			end
+			set_marker(buf, last + 1, t)
 			vim.api.nvim_buf_set_extmark(buf, ns, last, 0, { virt_lines = lines })
 			table.insert(blocks, { line = last + 1, n = #lines })
 		else
@@ -574,8 +596,8 @@ local function draw_stacked(hs)
 		local virt = { { { blank, "Normal" }, { ("@@ -%d,%d +%d,%d @@"):format(os_, oc, ns_, nc), "ReviewHunk" } } }
 		for k, chunks in ipairs(code) do
 			local num = tostring(os_ + k - 1)
-			-- as the status column lays out a line: number, space, one sign slot (2), the bar
-			local line = { { (" "):rep(math.max(0, gutter - 4 - #num)) .. num .. "   ", "LineNr" }, { "▌", "ReviewDelSign" } }
+			-- as the status column lays out a line: number, space, a sign slot (2), marker, bar
+			local line = { { (" "):rep(math.max(0, gutter - 5 - #num)) .. num .. "    ", "LineNr" }, { "▌", "ReviewDelSign" } }
 			vim.list_extend(line, chunks)
 			table.insert(line, { (" "):rep(math.max(0, width - vim.fn.strdisplaywidth(removed[k]))), "ReviewDel" })
 			table.insert(virt, line)
@@ -713,7 +735,7 @@ local function render()
 		end
 	end
 	follow_code(S.threads)
-	S.bars = {}
+	S.bars, S.markers = {}, {}
 	local cur = cur_file()
 	-- Narrow windows still get readable lines; the rest runs off the edge like long code does.
 	local width = math.max(40, math.min(100, (valid_win(S.new_win) and vim.api.nvim_win_get_width(S.new_win) or 80) - 8))
@@ -758,6 +780,7 @@ local function render()
 		if valid_buf(S.new_buf) and #moved > 0 then
 			for _, t in ipairs(moved) do
 				vim.api.nvim_buf_set_extmark(S.new_buf, ns, t.end_line - 1, 0, { virt_lines = threads.lines(t, width, folded(t), { base = project_url() }) })
+				set_marker(S.new_buf, t.end_line, t)
 			end
 		end
 		draw_stacked(hs)
@@ -1170,9 +1193,10 @@ end
 
 local WIN_OPTS = { "number", "relativenumber", "signcolumn", "cursorline", "foldcolumn", "wrap", "winhighlight", "fillchars", "winbar", "statuscolumn", "foldmethod", "foldenable" }
 
--- Fold column, line number, signs (diagnostics), then the review's bar right next to the
--- code, as in tuicr: a comment, or an added / removed line. Virtual lines get no number.
-local STATUSCOLUMN = "%C%=%{v:virtnum==0?v:lnum:''} %s%{%v:lua.require'tuicr_review'.bar()%}"
+-- Fold column, line number, signs (diagnostics), the comment marker (the author's initial
+-- in their colour on the line a thread hangs from, like GitLab's avatar), then the diff bar
+-- right next to the code, as in tuicr. Virtual lines get no number.
+local STATUSCOLUMN = "%C%=%{v:virtnum==0?v:lnum:''} %s%{%v:lua.require'tuicr_review'.marker()%}%{%v:lua.require'tuicr_review'.bar()%}"
 
 
 local function style(win, side)
@@ -2478,10 +2502,29 @@ function M.fold()
 	end
 	local list = threads_here()
 	if #list == 0 then
-		return vim.cmd("silent! normal! " .. vim.v.count1 .. "za") -- no thread: the code fold
+		return vim.cmd("silent! normal! " .. vim.v.count1 .. "za") -- no thread: the code fold (za stays vim's)
 	end
 	for _, t in ipairs(list) do
 		S.folded[t.key] = not folded(t)
+	end
+	render()
+end
+
+-- All of this file's threads open, or all folded when any is open.
+function M.fold_all()
+	if not need_review() then
+		return
+	end
+	local path = cur_file() and cur_file().path
+	local mine = vim.tbl_filter(function(t)
+		return t.path == path and in_view(t)
+	end, S.threads)
+	local any_open = false
+	for _, t in ipairs(mine) do
+		any_open = any_open or not folded(t)
+	end
+	for _, t in ipairs(mine) do
+		S.folded[t.key] = any_open
 	end
 	render()
 end
@@ -2669,7 +2712,7 @@ end
 -- Sections like tuicr's `?`.
 local HELP = {
 	{ "Navigation", { "next_hunk", "prev_hunk", "next_file", "prev_file", "next_comment", "prev_comment", "next_commit", "prev_commit", "versions", "made", "focus_next", "focus_prev" } },
-	{ "Comments", { "comment", "file_comment", "note", "thread", "reply", "edit", "delete", "fold", "threads", "open_links" } },
+	{ "Comments", { "comment", "file_comment", "note", "thread", "reply", "edit", "delete", "fold", "fold_all", "threads", "open_links" } },
 	{ "Review", { "layout", "reviewed", "refresh", "send", "close", "help" } },
 	{ "GitLab", { "publish", "resolve", "react", "upvote" } },
 }
@@ -2917,7 +2960,8 @@ ACTIONS = {
 	resolve = { fn = M.resolve, desc = "Resolve / reopen the thread here (on GitLab if it is there)" },
 	react = { fn = M.react, desc = "React with an emoji to the GitLab thread here" },
 	upvote = { fn = M.upvote, desc = "👍 the merge request (again: take it back)" },
-	fold = { fn = M.fold, desc = "Fold / unfold the thread here" },
+	fold = { fn = M.fold, desc = "Fold / unfold the thread here (or the code)" },
+	fold_all = { fn = function() M.fold_all() end, desc = "Fold / unfold every thread in the file" },
 	next_comment = { fn = function() M.jump(1) end, desc = "Next comment" },
 	prev_comment = { fn = function() M.jump(-1) end, desc = "Previous comment" },
 	next_file = { fn = function() M.step(1) end, desc = "Next file" },

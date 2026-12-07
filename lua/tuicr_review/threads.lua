@@ -239,12 +239,21 @@ function M.lines(t, width, folded, opts)
 			{ fill(used), border },
 		}
 	end
-	if folded then
+	if folded then -- one line, no box: a marker, who, where, and how it starts
 		local text = (first.body or ""):gsub("%s+", " ")
-		local more = #t.notes > 1 and (" +%d" .. (#t.notes == 2 and " reply" or " replies")):format(#t.notes - 1) or ""
-		local line = header("", first, line_info(t))
-		line[4] = { "▸ " .. vim.fn.strcharpart(text, 0, math.max(10, width - vim.fn.strdisplaywidth(line[1][1] .. line[2][1] .. line[3][1]) - #more - 3)) .. more, "ReviewMeta" }
-		return { line }, { 1 }
+		local more = #t.notes > 1 and (" · +%d %s"):format(#t.notes - 1, #t.notes == 2 and "reply" or "replies") or ""
+		local head = "[" .. first.author .. (#states > 0 and (" " .. table.concat(states, " ")) or "") .. "]"
+		local where = line_info(t)
+		local room = width - vim.fn.strdisplaywidth("  ▸ " .. head .. " " .. where .. "  " .. more) - 2
+		return {
+			{
+				{ "  ▸ ", border },
+				{ head, { M.author_hl(first), "ReviewBold" } },
+				{ (where ~= "" and (" " .. where) or "") .. "  ", "ReviewMeta" },
+				{ vim.fn.strcharpart(text, 0, math.max(10, room)), "ReviewMeta" },
+				{ more, "ReviewMeta" },
+			},
+		}, { 1 }
 	end
 	local out, owner = {}, {}
 	local ft = t.path and vim.filetype.match({ filename = t.path }) or nil

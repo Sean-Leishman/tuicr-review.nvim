@@ -36,8 +36,9 @@ The diff opens **stacked**, like tuicr's unified view: one window holding the re
 old line numbers, added lines on green, and the changed part of a changed line stronger.
 Unchanged code folds away. `;d` switches to side by side (old | new) and back, as tuicr's
 `:diff` does; `setup({ layout = "side" })` makes that the default. A bar next to the code
-marks added (`▌` green), removed (`▌` red) and commented (`┃`) lines, after the number and any
-diagnostic signs, as in tuicr.
+marks added (`▌` green) and removed (`▌` red) lines, after the number and any diagnostic
+signs, as in tuicr; next to it, a thread's author initial in their colour marks the line it
+hangs from, like GitLab's avatar.
 
 Side by side, old and new scroll together and stay row-aligned: diff filler covers added and removed lines,
 and every comment thread gets matching blank rows on the other side. Colours follow tuicr's
@@ -59,7 +60,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `x` | Resolve / reopen the thread at the cursor: on GitLab when it is there, else marked beside the session | |
 | `;r` | React with an emoji to the GitLab thread at the cursor (again: take it back) | |
 | `;+` | 👍 the merge request (again: take it back); the panel shows the MR's reactions | |
-| `za` | Fold / unfold the thread (resolved threads start folded) | |
+| `o` / `O` | Fold / unfold the thread here (no thread: the code fold) / every thread in the file; resolved and outdated threads start folded | |
 | `m` / `M` | Next / previous comment, on into the next file | `m` / `M` |
 | `]` / `[` | Next / previous hunk, on into the next / previous file | `]` / `[` |
 | `;d` | Stacked / side by side | `:diff` |
@@ -128,8 +129,10 @@ Key names are the ones in `require("tuicr_review").config`.
   review in a tmux window and sends the comments when nvim exits; the `/tuicr` Claude Code mod uses it.
 - For GitLab: [`glab`](https://gitlab.com/gitlab-org/cli), authenticated (`glab auth login`)
 - Optional: jj (colocated repos), tmux
-  (changes elsewhere show as "top level") and an LSP server with call hierarchy (clangd,
-  pyright, rust-analyzer, gopls) for the edges.
+  (changes elsewhere show as "top level"). Edges come from the LSP server: its call hierarchy
+  (clangd, pyright, rust-analyzer, gopls), else go-to-definition on each call site
+  (lua-language-server). With no server, a call counts only when it names a changed function
+  in the same file.
 
 ## How it works
 
@@ -212,7 +215,8 @@ Run it after upgrading tuicr or Neovim.
   checkout cannot be reviewed that way (its commits can, one at a time).
 - The prompt `tuicr-popup` builds gives line numbers without saying which commit a
   commit-view comment was made on.
-  plus up to 3 s for servers to attach). Only calls between changed functions are drawn, not
+  matching call site without call hierarchy (up to 3 s each, plus up to 3 s for servers to
+  attach). Only calls between changed functions are drawn, not
   their unchanged callers.
 - Opening an MR and publishing still wait for GitLab (about a second); only the first 100
   discussions and MRs load.
