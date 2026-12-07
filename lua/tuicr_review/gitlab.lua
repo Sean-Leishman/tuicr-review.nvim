@@ -255,6 +255,12 @@ end
 
 ------------------------------------------------------------------------------- drafts, publish
 
+-- Your GitLab username, so your own notes read "you".
+function M.me(root)
+	local user = M.api(root, "GET", "user")
+	return user and user.username
+end
+
 function M.drafts(root, mr)
 	return M.api(root, "GET", mr_path(mr, "/draft_notes?per_page=100"))
 end
@@ -282,14 +288,17 @@ end
 
 -- Post each comment as a draft. A line GitLab refuses (outside the MR diff) or a file comment
 -- on an older GitLab goes up as a general draft that quotes where it was.
--- comments: tuicr comments; files: path -> { path, old_path }. Returns posted, failures.
+-- comments: tuicr comments (c.reply_to: a discussion id to answer in instead); files: path ->
+-- { path, old_path }. Returns failures.
 function M.post(root, mr, comments, files, on_posted)
 	local failures = {}
 	for _, c in ipairs(comments) do
 		-- Without commit_id GitLab moves a commit's comment onto the MR head when it publishes.
 		local body = { note = c.content, commit_id = c.refs and c.refs.head_sha or nil }
 		local where
-		if c.path and c.start_line then
+		if c.reply_to then
+			body.in_reply_to_discussion_id = c.reply_to
+		elseif c.path and c.start_line then
 			body.position = M.position(root, mr, files[c.path] or { path = c.path }, c)
 			where = ("`%s:%s%s`"):format(
 				c.path,

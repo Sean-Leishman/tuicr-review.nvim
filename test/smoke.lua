@@ -144,6 +144,20 @@ end, "r marks the file reviewed in the session and the panel")
 vim.api.nvim_feedkeys("}", "x", false)
 check(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(wins().new)) == repo .. "/g.lua", "} goes to the next file")
 vim.api.nvim_feedkeys("{", "x", false)
+vim.api.nvim_set_current_win(wins().panel)
+vim.api.nvim_feedkeys("}", "x", false)
+vim.api.nvim_feedkeys("\t\t\t\t", "x", false) -- new -> panel -> old -> new -> panel
+local row = vim.api.nvim_win_get_cursor(0)[1]
+check(vim.api.nvim_buf_get_lines(0, row - 1, row, false)[1]:find("g.lua", 1, true) ~= nil, "Tab back to the panel lands on the file on screen")
+vim.api.nvim_feedkeys("{", "x", false)
+vim.api.nvim_set_current_win(wins().new)
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.api.nvim_feedkeys("]", "x", false)
+local first_hunk = vim.api.nvim_win_get_cursor(0)[1]
+vim.api.nvim_feedkeys("]]]", "x", false)
+check(first_hunk == 5 and vim.api.nvim_buf_get_name(0) == repo .. "/g.lua", "] walks the hunks, then into the next file")
+vim.api.nvim_feedkeys("[", "x", false)
+check(vim.api.nvim_buf_get_name(0) == repo .. "/f.lua" and vim.api.nvim_win_get_cursor(0)[1] == 17, "[ goes back to the last hunk of the previous file")
 vim.api.nvim_set_current_win(wins().new)
 vim.api.nvim_win_set_cursor(0, { 5, 0 })
 vim.api.nvim_feedkeys("dd", "x", false)
@@ -177,6 +191,9 @@ wait(function()
 		end
 	end
 end, "a comment on one commit records commit_id")
+vim.api.nvim_feedkeys(")", "x", false)
+check(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(wins().new)):find(repo, 1, true) == 1, "the last commit, clean in your checkout, is reviewed there")
+vim.api.nvim_feedkeys("(", "x", false)
 vim.api.nvim_feedkeys("(", "x", false)
 check(not virt_text(vim.api.nvim_win_get_buf(wins().new)):find("own commit", 1, true), "and is not drawn in the range view")
 

@@ -31,6 +31,8 @@ M.config = {
 		prev_comment = "M",
 		next_file = "}",
 		prev_file = "{",
+		next_hunk = "]",
+		prev_hunk = "[",
 		next_commit = ")",
 		prev_commit = "(",
 		reviewed = "r",
@@ -142,11 +144,16 @@ local function set_highlights()
 	hl("ReviewReviewed", { fg = green })
 	hl("ReviewCurrent", { link = "CursorLine" })
 	hl("ReviewHeader", { link = "Title" })
-	hl("ReviewComment", { link = "DiagnosticVirtualTextWarn" })
-	hl("ReviewAgent", { link = "DiagnosticVirtualTextInfo" })
-	hl("ReviewRemote", { link = "DiagnosticVirtualTextHint" })
+	-- Text colour only: colorschemes often give diagnostics a background, which turns every
+	-- thread line into a dark block.
+	local function fg(name, fallback)
+		return vim.api.nvim_get_hl(0, { name = name, link = false }).fg or fallback
+	end
+	hl("ReviewComment", { fg = fg("DiagnosticWarn", yellow) })
+	hl("ReviewAgent", { fg = fg("DiagnosticInfo", blue) })
+	hl("ReviewRemote", { fg = fg("DiagnosticHint", pink) })
 	hl("ReviewSent", { link = "Comment" })
-	hl("ReviewSign", { link = "DiagnosticWarn" })
+	hl("ReviewSign", { fg = fg("DiagnosticWarn", yellow) })
 	hl("ReviewBorder", { fg = blend(bg, overlay, 80) })
 	hl("ReviewMeta", { link = "Comment" })
 	hl("ReviewBadge", { link = "Special" })
@@ -361,9 +368,24 @@ local function render_panel()
 	add("")
 	add("? keys", "ReviewMeta")
 	S.panel_rows = rows
+	local in_panel = vim.api.nvim_get_current_win() == S.panel_win
+	local cursor = valid_win(S.panel_win) and vim.api.nvim_win_get_cursor(S.panel_win)
 	vim.bo[S.panel_buf].modifiable = true
 	vim.api.nvim_buf_set_lines(S.panel_buf, 0, -1, false, lines)
 	vim.bo[S.panel_buf].modifiable = false
+	-- Rewriting the lines moves the panel's cursor: keep it where you left it while you are in
+	-- the panel, else on the file on screen, so <Tab> back lands there.
+	if cursor then
+		local row = math.min(cursor[1], #lines)
+		if not in_panel then
+			for r, info in pairs(rows) do
+				if info.file == S.cur then
+					row = r
+				end
+			end
+		end
+		vim.api.nvim_win_set_cursor(S.panel_win, { row, 0 })
+	end
 	vim.api.nvim_buf_clear_namespace(S.panel_buf, ns, 0, -1)
 	for _, m in ipairs(marks) do
 		local row, from, to, hl = m[1], m[2], m[3], m[4]
@@ -428,10 +450,12 @@ local function render()
 		remote = S.remote,
 		delivered = S.delivered,
 		posted = S.gl.posted,
+		linked = S.linked,
 		mr = S.mr,
 	})
 	local cur = cur_file()
-	local width = math.min(100, (valid_win(S.new_win) and vim.api.nvim_win_get_width(S.new_win) or 80) - 8)
+	-- Narrow windows still get readable lines; the rest runs off the edge like long code does.
+	local width = math.max(40, math.min(100, (valid_win(S.new_win) and vim.api.nvim_win_get_width(S.new_win) or 80) - 8))
 	local by_path, old = {}, {}
 	for _, t in ipairs(S.threads) do
 		if t.path and in_view(t) then
@@ -488,13 +512,14 @@ local function load_remote()
 	end
 	local mr, root = S.mr, S.root
 	local remote = {}
-	local mine = {}
+	local mine = {} -- published text -> local comment id
 	for _, c in ipairs(S.comments) do
 		local p = S.gl.posted[c.id]
 		if p and p.published then
-			mine[vim.trim(c.content)] = true
+			mine[vim.trim(c.content)] = c.id
 		end
 	end
+	local linked = {}
 	local function anchor(t, pos)
 		if not pos or not pos.new_path then
 			return t
@@ -510,6 +535,7 @@ local function load_remote()
 		t.outdated = pos.head_sha ~= mr.diff_refs.head_sha
 		return t
 	end
+	S.me = S.me or gitlab.me(root)
 	local discussions, err = gitlab.discussions(root, mr)
 	if not discussions then
 		notify("GitLab: " .. err, vim.log.levels.WARN)
@@ -521,17 +547,22 @@ local function load_remote()
 		local first = notes[1]
 		if first then
 			local body = vim.trim(first.body or "")
-			local is_mine = false
-			for text in pairs(mine) do
-				if body == text or vim.endswith(body, "\n\n" .. text) then
-					is_mine = true
+			local own
+			for text, id in pairs(mine) do
+				-- as posted, quoted (`file:line` first), or with your replies after it
+				if body == text or vim.endswith(body, "\n\n" .. text) or vim.startswith(body, text .. "\n\n") then
+					own = id
 				end
 			end
-			if not (is_mine and #notes == 1) then
-				local t = { key = "gl:" .. d.id, id = d.id, remote = true, resolvable = first.resolvable, resolved = first.resolved, notes = {} }
-				for _, n in ipairs(notes) do
-					table.insert(t.notes, { kind = "remote", author = "@" .. n.author.username, body = n.body, time = n.created_at, tags = {} })
-				end
+			local replies = {}
+			for i, n in ipairs(notes) do
+				local name = n.author.username == S.me and "you" or ("@" .. n.author.username)
+				replies[i] = { kind = "remote", author = name, body = n.body, time = n.created_at, tags = {} }
+			end
+			if own then -- your comment: shown as your local thread, with GitLab's replies in it
+				linked[own] = { id = d.id, resolvable = first.resolvable, resolved = first.resolved, replies = vim.list_slice(replies, 2) }
+			else
+				local t = { key = "gl:" .. d.id, id = d.id, remote = true, resolvable = first.resolvable, resolved = first.resolved, notes = replies }
 				table.insert(remote, anchor(t, first.position))
 			end
 		end
@@ -546,7 +577,7 @@ local function load_remote()
 			table.insert(remote, anchor(t, dn.position))
 		end
 	end
-	S.remote = remote
+	S.remote, S.linked = remote, linked
 end
 
 local function refresh(with_remote)
@@ -760,13 +791,6 @@ function M.open_file(i)
 		vim.cmd("silent! normal! gg]c")
 	end)
 	render()
-	if valid_win(S.panel_win) then
-		for row, info in pairs(S.panel_rows or {}) do
-			if info.file == i then
-				pcall(vim.api.nvim_win_set_cursor, S.panel_win, { row, 0 })
-			end
-		end
-	end
 end
 
 -- Show the whole range (commit 0 / nil) or one commit of it. A commit's new side is a
@@ -777,11 +801,13 @@ function M.select_commit(i)
 	end
 	local c = (i and i > 0) and S.commits[i] or nil
 	if c then
-		local wt, err = git.worktree(S.root, c.sha)
+		local wt, err, ours = git.worktree(S.root, c.sha)
 		if not wt then
 			return notify(err, vim.log.levels.ERROR)
 		end
-		S.worktree = wt -- removed on close
+		if ours then
+			S.worktree = wt -- removed on close
+		end
 		local files, ferr = git.changed_files(S.root, c.parent, c.sha)
 		if not files then
 			return notify(ferr, vim.log.levels.ERROR)
@@ -802,6 +828,31 @@ function M.step_commit(d)
 		return
 	end
 	M.select_commit((commit_index() + d) % (#S.commits + 1))
+end
+
+-- Next/previous hunk (vim's ]c / [c), on into the next/previous file like tuicr's ] / [.
+function M.hunk(d)
+	if not S then
+		return
+	end
+	local win = vim.api.nvim_get_current_win()
+	if win ~= S.old_win and win ~= S.new_win then
+		win = S.new_win
+		vim.api.nvim_set_current_win(win)
+	end
+	for _ = 1, vim.v.count1 do
+		local before = vim.api.nvim_win_get_cursor(win)[1]
+		vim.cmd("silent! normal! " .. (d > 0 and "]c" or "[c"))
+		if vim.api.nvim_win_get_cursor(win)[1] == before then
+			local side = win == S.old_win and "old" or "new"
+			M.step(d) -- lands on the first hunk
+			win = side == "old" and S.old_win or S.new_win
+			vim.api.nvim_set_current_win(win)
+			if d < 0 then
+				vim.cmd("silent! normal! G[c")
+			end
+		end
+	end
 end
 
 function M.step(d)
@@ -929,6 +980,7 @@ start = function(root, base, used, mr)
 		delivered = {},
 		meta = session.meta(path),
 		folded = {},
+		linked = {},
 		active = {},
 		gl = gl,
 		mr = mr,
@@ -1261,7 +1313,7 @@ local function reply_to(t)
 		return notify("A GitLab draft: publish it first, or edit it in GitLab")
 	end
 	input("reply: " .. threads.summary(t), function(text)
-		if t.remote then
+		if t.id then -- a GitLab thread, or your comment published as one
 			local _, err = gitlab.reply(S.root, S.mr, t.id, text)
 			if err then
 				return notify("GitLab: " .. err, vim.log.levels.ERROR)
@@ -1273,8 +1325,8 @@ local function reply_to(t)
 end
 
 local function resolve(t)
-	if not (t.remote and t.id and t.resolvable) then
-		return notify("Only GitLab threads can be resolved")
+	if not (t.id and t.resolvable) then
+		return notify("Only threads on GitLab can be resolved (publish yours first)")
 	end
 	local _, err = gitlab.resolve(S.root, S.mr, t.id, not t.resolved)
 	if err then
@@ -1489,7 +1541,7 @@ end
 
 local HELP_ORDER = {
 	"comment", "file_comment", "note", "reply", "delete", "resolve", "fold", "next_comment", "prev_comment",
-	"next_file", "prev_file", "next_commit", "prev_commit", "reviewed", "threads", "refresh",
+	"next_hunk", "prev_hunk", "next_file", "prev_file", "next_commit", "prev_commit", "reviewed", "threads", "refresh",
 	"focus_next", "focus_prev", "send", "publish", "close", "help",
 }
 
@@ -1508,7 +1560,6 @@ function M.help()
 	end
 	vim.list_extend(lines, {
 		"",
-		"  ]c / [c  next / previous hunk",
 		"  <C-w>h/l move between panes",
 		"  gd K gr  LSP as usual (the diff windows are read-only)",
 		"  panel    <CR> opens the file, commit or thread under the cursor",
@@ -1617,9 +1668,9 @@ function M.publish()
 	if git.dirty(root) then
 		return notify("Uncommitted changes would shift line numbers; commit or stash them first", vim.log.levels.ERROR)
 	end
-	local pending = vim.tbl_filter(function(c)
+	local pending = vim.deepcopy(vim.tbl_filter(function(c)
 		return not threads.is_agent(c.author) and not S.gl.posted[c.id]
-	end, S.comments)
+	end, S.comments))
 	local base_ok = S.base == mr.diff_refs.base_sha
 	local parents = {}
 	for _, c in ipairs(S.commits) do
@@ -1632,6 +1683,35 @@ function M.publish()
 			c.start_line = nil -- lines from a commit or base outside this MR: post as a quoted note
 		end
 	end
+	-- A reply of yours goes into the discussion its thread already has on GitLab; replies in a
+	-- thread not on GitLab yet go up with its first comment, as one note.
+	local discussion = {}
+	for _, t in ipairs(S.threads) do
+		if t.id and not t.remote then
+			for _, n in ipairs(t.notes) do
+				if n.id then
+					discussion[n.id] = t.id
+				end
+			end
+		end
+	end
+	local first_of, grouped = {}, {}
+	for _, c in ipairs(pending) do
+		local key = threads.anchor_key(c)
+		if discussion[c.id] then
+			c.reply_to = discussion[c.id]
+			table.insert(grouped, c)
+		elseif first_of[key] then
+			local head = first_of[key]
+			head.content = head.content .. "\n\n" .. c.content
+			table.insert(head.also, c.id)
+		else
+			c.also = {}
+			first_of[key] = c
+			table.insert(grouped, c)
+		end
+	end
+	pending = grouped
 	local others = #vim.tbl_filter(function(t)
 		return t.draft
 	end, S.remote)
@@ -1651,7 +1731,9 @@ function M.publish()
 		files[f.path] = f
 	end
 	local failures = gitlab.post(root, mr, pending, files, function(c, draft_id)
-		S.gl.posted[c.id] = { draft_id = draft_id, published = false }
+		for _, id in ipairs(vim.list_extend({ c.id }, c.also or {})) do
+			S.gl.posted[id] = { draft_id = draft_id, published = false }
+		end
 		gitlab.save(S.session, S.gl)
 	end)
 	local _, perr = gitlab.publish_all(root, mr)
@@ -1694,6 +1776,8 @@ ACTIONS = {
 	prev_comment = { fn = function() M.jump(-1) end, desc = "Previous comment" },
 	next_file = { fn = function() M.step(1) end, desc = "Next file" },
 	prev_file = { fn = function() M.step(-1) end, desc = "Previous file" },
+	next_hunk = { fn = function() M.hunk(1) end, desc = "Next hunk, on into the next file" },
+	prev_hunk = { fn = function() M.hunk(-1) end, desc = "Previous hunk" },
 	next_commit = { fn = function() M.step_commit(1) end, desc = "Next commit (after the last: all)" },
 	prev_commit = { fn = function() M.step_commit(-1) end, desc = "Previous commit" },
 	reviewed = { fn = M.toggle_reviewed, desc = "Toggle file reviewed" },

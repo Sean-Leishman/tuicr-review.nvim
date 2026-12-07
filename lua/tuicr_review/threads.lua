@@ -45,7 +45,7 @@ function M.wrap(text, width)
 	return out
 end
 
-local function anchor_key(c)
+function M.anchor_key(c)
 	return table.concat({ c.commit or "", c.path or "", c.start_line and (c.side or "new") or "", c.start_line or "", c.end_line or "" }, "|")
 end
 
@@ -53,7 +53,7 @@ end
 function M.build(ctx)
 	local list, by = {}, {}
 	for _, c in ipairs(ctx.comments) do
-		local key = anchor_key(c)
+		local key = M.anchor_key(c)
 		local t = by[key]
 		if not t then
 			t = {
@@ -88,6 +88,19 @@ function M.build(ctx)
 			note.done = ctx.delivered[c.id] and (posted and posted.published or not ctx.mr)
 		end
 		table.insert(t.notes, note)
+	end
+	-- Your comments published to GitLab: the thread takes the discussion's id, state and replies.
+	for _, t in ipairs(list) do
+		for _, n in ipairs(vim.list_slice(t.notes)) do
+			local d = n.id and (ctx.linked or {})[n.id]
+			if d then
+				t.id, t.resolvable, t.resolved = d.id, d.resolvable, d.resolved
+				vim.list_extend(t.notes, d.replies)
+				table.sort(t.notes, function(a, b)
+					return (a.time or "") < (b.time or "")
+				end)
+			end
+		end
 	end
 	vim.list_extend(list, ctx.remote)
 	return list

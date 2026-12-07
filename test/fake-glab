@@ -16,6 +16,7 @@ done
 printf '%s %s %s\n' "$method" "$path" "$input" >> "$GLAB_LOG"
 mr='{"iid":7,"project_id":1,"title":"Fix f","author":{"username":"alice"},"web_url":"https://gitlab.example/mr/7","source_branch":"feature","target_branch":"main","state":"opened","sha":"'$MR_HEAD'","diff_refs":{"base_sha":"'$MR_BASE'","start_sha":"'$MR_BASE'","head_sha":"'$MR_HEAD'"}}'
 case "$method $path" in
+	"GET user") echo '{"username":"me"}' ;;
 	"GET projects/:id/merge_requests/7") echo "$mr" ;;
 	"GET projects/:id/repository/commits/"*) echo "[$mr]" ;;
 	"GET projects/1/merge_requests/7/discussions"*)
