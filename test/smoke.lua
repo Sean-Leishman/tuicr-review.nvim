@@ -133,6 +133,32 @@ wait(function()
 	local text = virt_text(fbuf)
 	return text:find("Claude", 1, true) and text:find("ai-generated", 1, true)
 end, "agent reply appears in the thread, marked ai-generated")
+-- Pickers (several threads or comments on a line) choose the entry containing `pick`.
+local pick
+vim.ui.select = function(items, opts, cb)
+	for _, item in ipairs(items) do
+		if (opts.format_item or tostring)(item):find(pick, 1, true) then
+			return cb(item)
+		end
+	end
+	cb(nil)
+end
+local function count(text, needle)
+	return select(2, text:gsub(needle, ""))
+end
+vim.api.nvim_win_set_cursor(w.new, { 5, 0 })
+vim.api.nvim_feedkeys("c", "x", false)
+type_comment("second point on line 5")
+wait(function()
+	return count(virt_text(fbuf), "┌─") == 2
+end, "a second c on the line starts its own thread")
+pick = "second point"
+vim.api.nvim_feedkeys("a", "x", false)
+type_comment("reply to the second")
+wait(function()
+	local text = virt_text(fbuf)
+	return count(text, "┌─") == 2 and text:find("second point on line 5.-reply to the second") ~= nil
+end, "a picks the thread and replies inside it")
 check(height(w.old) == height(w.new), ("both sides the same height (%d / %d)"):format(height(w.old), height(w.new)))
 check(virt_text(vim.api.nvim_win_get_buf(w.old)):find("@@ -5,1 +5,1 @@", 1, true) ~= nil, "hunk headers on the old side")
 
@@ -161,6 +187,7 @@ vim.api.nvim_feedkeys("[", "x", false)
 check(vim.api.nvim_buf_get_name(0) == repo .. "/f.lua" and vim.api.nvim_win_get_cursor(0)[1] == 17, "[ goes back to the last hunk of the previous file")
 vim.api.nvim_set_current_win(wins().new)
 vim.api.nvim_win_set_cursor(0, { 5, 0 })
+pick = "why 50?"
 vim.api.nvim_feedkeys("dd", "x", false)
 wait(function()
 	return not virt_text(fbuf):find("why 50?", 1, true)

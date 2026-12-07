@@ -41,7 +41,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 
 | Key | | tuicr |
 |---|---|---|
-| `c` | Comment on the line, or the visual selection. The side is the window you are in | `c` |
+| `c` | New thread on the line, or the visual selection. The side is the window you are in | `c` |
 | `C` | Comment on the file | `C` |
 | `;c` | Comment on the whole review | `;c` |
 | `a` | Reply to the thread at the cursor: yours, an agent's, or a GitLab one. Put the cursor on the code line the thread hangs under | |
@@ -131,8 +131,11 @@ Key names are the ones in `require("tuicr_review").config`.
 - **Comments on a commit** are stored with tuicr's `commit_id` and drawn only with that commit;
   range comments only with the range. `;t` lists both and jumps between views. They go to
   GitLab against that commit's diff.
-- **Threads:** a reply is a comment at the same anchor (what agents do already), so a thread
-  is every comment on one spot, oldest first. Agent comments are marked `ai-generated`.
+- **Threads:** every `c` starts a thread, so a line can carry several. `a` replies inside the
+  thread at the cursor (a picker when the line has more than one); tuicr's comments have no
+  parent, so which thread a reply belongs to is kept beside the session in
+  `<session>.threads.json`. Agents reply with `tuicr review add` at the same spot, so an
+  agent's comment joins the latest thread there. Agent comments are marked `ai-generated`.
   Once your comment is on GitLab, its discussion's replies appear in your thread, `a` answers
   in that discussion and `x` resolves it. Replies you write before publishing go up with the
   comment as one note.
