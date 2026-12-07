@@ -120,8 +120,9 @@ local function wrap(segs, width, hl, lead)
 	return out
 end
 
--- Treesitter-highlighted chunks for each line of a code block.
-local function code_lines(lines, lang)
+-- Treesitter-highlighted chunks for lines of code in `lang` (nil: no syntax), each character
+-- on the background bg(line, col) gives (a group, or nil for none).
+function M.highlight(lines, lang, bg)
 	local groups = {}
 	for i, l in ipairs(lines) do
 		groups[i] = {}
@@ -130,9 +131,9 @@ local function code_lines(lines, lang)
 		end
 	end
 	local code = table.concat(lines, "\n")
-	local ok, parser = pcall(vim.treesitter.get_string_parser, code, lang)
-	local query = ok and vim.treesitter.query.get(lang, "highlights")
-	if ok and query then
+	local ok, parser = pcall(vim.treesitter.get_string_parser, code, lang or "")
+	local query = lang and ok and vim.treesitter.query.get(lang, "highlights")
+	if query then
 		local tree = parser:parse()[1]
 		for id, node in query:iter_captures(tree:root(), code, 0, -1) do
 			local name = query.captures[id]
@@ -151,21 +152,37 @@ local function code_lines(lines, lang)
 	end
 	local out = {}
 	for i, l in ipairs(lines) do
-		local chunks, from = { { " ", "ReviewCode" } }, 1
+		local chunks, from = {}, 1
+		local function key(c)
+			return tostring(groups[i][c]) .. "|" .. tostring(bg(i, c))
+		end
 		for c = 2, #l + 1 do
-			if c > #l or groups[i][c] ~= groups[i][from] then
-				local g = groups[i][from]
-				table.insert(chunks, { l:sub(from, c - 1), g and { "ReviewCode", g } or "ReviewCode" })
+			if c > #l or key(c) ~= key(from) then
+				local g, b = groups[i][from], bg(i, from)
+				local hl = b and (g and { b, g } or b) or (g or "Normal")
+				table.insert(chunks, { l:sub(from, c - 1), hl })
 				from = c
 			end
 		end
-		table.insert(chunks, { " ", "ReviewCode" })
 		table.insert(out, chunks)
 	end
 	return out
 end
 
-local function language(tag, ft)
+-- A code block in a comment: on its own background, a space of padding either side.
+local function code_lines(lines, lang)
+	local out = M.highlight(lines, lang, function()
+		return "ReviewCode"
+	end)
+	for _, chunks in ipairs(out) do
+		table.insert(chunks, 1, { " ", "ReviewCode" })
+		table.insert(chunks, { " ", "ReviewCode" })
+	end
+	return out
+end
+
+-- The treesitter language for a fence tag or filetype, when its parser is installed.
+function M.language(tag, ft)
 	tag = (tag or ""):match("^[%w_+%-]*")
 	if tag == "" or tag == "suggestion" then
 		tag = ft or ""
@@ -191,17 +208,11 @@ function M.render(text, width, hl, opts)
 				table.insert(block, src[i])
 				i = i + 1
 			end
-			local lang = language(tag, opts.ft)
+			local lang = M.language(tag, opts.ft)
 			if tag:match("^suggestion") then
 				table.insert(out, { { "suggested change:", { hl, "ReviewItalic" } } })
 			end
-			if lang then
-				vim.list_extend(out, code_lines(block, lang))
-			else
-				for _, l in ipairs(block) do
-					table.insert(out, { { " " .. l .. " ", "ReviewCode" } })
-				end
-			end
+			vim.list_extend(out, code_lines(block, lang))
 		elseif line:match("^%s*$") then
 			table.insert(out, { { "", hl } })
 		else

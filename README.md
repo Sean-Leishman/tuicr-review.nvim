@@ -31,7 +31,15 @@ Code review in Neovim for agent-written diffs and GitLab merge requests.
   A   g.lua             │        ╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱ │     11 local y1 = 1
 ```
 
-Old and new scroll together and stay row-aligned: diff filler covers added and removed lines,
+The diff opens **stacked**, like tuicr's unified view: one window holding the real file
+(so LSP works), each hunk's removed lines shown above their place as code on red with their
+old line numbers, added lines on green, and the changed part of a changed line stronger.
+Unchanged code folds away. `;d` switches to side by side (old | new) and back, as tuicr's
+`:diff` does; `setup({ layout = "side" })` makes that the default. A bar next to the code
+marks added (`▌` green), removed (`▌` red) and commented (`┃`) lines, after the number and any
+diagnostic signs, as in tuicr.
+
+Side by side, old and new scroll together and stay row-aligned: diff filler covers added and removed lines,
 and every comment thread gets matching blank rows on the other side. Colours follow tuicr's
 (green added, red removed, stronger for the changed characters), blended into your colorscheme.
 
@@ -54,6 +62,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `za` | Fold / unfold the thread (resolved threads start folded) | |
 | `m` / `M` | Next / previous comment, on into the next file | `m` / `M` |
 | `]` / `[` | Next / previous hunk, on into the next / previous file | `]` / `[` |
+| `;d` | Stacked / side by side | `:diff` |
 | `}` / `{` | Next / previous file | `}` / `{` |
 | `)` / `(` | Next / previous commit; past the last comes the whole range | `)` / `(` |
 | `;v` | Changes since an earlier version: an MR's pushed versions and every HEAD the review has seen (after Claude's next round, or a rebase) | |
@@ -96,6 +105,7 @@ The comment box submits with `:w` or `<C-s>`; `q` cancels.
   lazy = false, -- `nvim +Review` from tuicr-popup needs the commands at startup
   config = function()
     require("tuicr_review").setup({
+      layout = "side",            -- open side by side ("stacked" is the default)
       keys = { resolve = "X" },   -- change a review key; false turns one off
       leader = { send = false },  -- change or drop a global map; `leader = false` drops them all
     })

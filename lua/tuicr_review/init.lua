@@ -19,6 +19,9 @@ local PANEL_WIDTH = 30
 local diff_text = vim.text and vim.text.diff or vim.diff
 
 M.config = {
+	-- "stacked": one window, removed lines shown above their place (like tuicr's unified view);
+	-- "side": old and new side by side. ;d switches.
+	layout = "stacked",
 	-- Buffer-local keys in the review's windows, taken from tuicr where it has one (`;` is
 	-- tuicr's leader). false turns one off.
 	keys = {
@@ -45,6 +48,7 @@ M.config = {
 		focus_next = "<Tab>",
 		focus_prev = "<S-Tab>",
 		thread = "<CR>", -- the thread at the cursor, comment by comment
+		layout = ";d", -- stacked / side by side, like tuicr's :diff
 		versions = ";v", -- changes since an earlier version (after a rebase, the next round)
 		made = ";m", -- the code as the thread at the cursor was made on
 		threads = ";t",
@@ -104,6 +108,29 @@ local function rel(buf)
 	end
 end
 
+-- One window with removed lines above their place, or old and new side by side.
+local function stacked()
+	return S.layout == "stacked"
+end
+
+-- The bar for the line the status column is drawing.
+function M.bar()
+	if vim.v.virtnum ~= 0 or not S or not S.bars then
+		return " "
+	end
+	-- the status column is drawn with its window current
+	local rows = S.bars[vim.api.nvim_win_get_buf(vim.g.statusline_winid or vim.api.nvim_get_current_win())]
+	local mark = rows and rows[vim.v.lnum]
+	return mark and ("%#" .. mark[2] .. "#" .. mark[1] .. "%*") or " "
+end
+
+local function set_bar(buf, row, glyph, hl, over)
+	S.bars[buf] = S.bars[buf] or {}
+	if over or not S.bars[buf][row] then
+		S.bars[buf][row] = { glyph, hl }
+	end
+end
+
 local function cur_file()
 	return S and S.view.files[S.cur]
 end
@@ -146,6 +173,10 @@ local function set_highlights()
 	hl("ReviewDelText", { bg = blend(bg, red, 38) })
 	hl("ReviewFiller", { fg = blend(bg, overlay, 45) })
 	hl("ReviewHunk", { fg = blue, italic = true })
+	hl("ReviewOldLabel", { fg = red, bg = blend(bg, red, 22), bold = true })
+	hl("ReviewNewLabel", { fg = green, bg = blend(bg, green, 22), bold = true })
+	hl("ReviewAddSign", { fg = green })
+	hl("ReviewDelSign", { fg = red })
 	hl("ReviewStatusAdded", { fg = green })
 	hl("ReviewStatusModified", { fg = yellow })
 	hl("ReviewStatusDeleted", { fg = red })
@@ -278,7 +309,7 @@ local function draw(buf, list, width)
 			local first = math.min(t.start_line, n) - 1
 			local last = math.min(t.end_line or t.start_line, n) - 1
 			for row = first, last do
-				vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { sign_text = "▎", sign_hl_group = "ReviewSign" })
+				set_bar(buf, row + 1, "┃", "ReviewSign", true)
 			end
 			vim.api.nvim_buf_set_extmark(buf, ns, last, 0, { virt_lines = lines })
 			table.insert(blocks, { line = last + 1, n = #lines })
@@ -466,11 +497,11 @@ local function set_winbars()
 		label
 	)
 	if valid_win(S.old_win) then
-		vim.wo[S.old_win].winbar = ("%%#ReviewDelText# old %%* %%#Comment#%s:%%*%s"):format(S.view.base:sub(1, 8), esc(f.old_path or f.path))
+		vim.wo[S.old_win].winbar = ("%%#ReviewOldLabel# old %%* %%#Comment#%s:%%*%s"):format(S.view.base:sub(1, 8), esc(f.old_path or f.path))
 	end
 	if valid_win(S.new_win) then
 		local name = vim.api.nvim_win_get_buf(S.new_win) == S.new_buf and f.path or (rel(vim.api.nvim_win_get_buf(S.new_win)) or "")
-		vim.wo[S.new_win].winbar = ("%%#ReviewAddText# new %%* %s%s %%=%%#Comment#%s "):format(
+		vim.wo[S.new_win].winbar = ((stacked() and "%%#ReviewOldLabel# old %%*%%#ReviewNewLabel# new %%*" or "%%#ReviewNewLabel# new %%*") .. " %s%s %%=%%#Comment#%s "):format(
 			esc(name),
 			f.status == "deleted" and " (deleted)" or "",
 			esc(info)
@@ -485,6 +516,111 @@ end
 
 -- Draw every thread: new-side ones in whatever buffer has that file of the tree under review
 -- loaded (so they follow you through LSP jumps), old-side ones in the base buffer on screen.
+-- The stacked diff, drawn into the real file: each hunk's removed lines above where they
+-- were, as code on red with their old numbers in the gutter, and its added lines on green
+-- with a bar, the changed part of a changed line stronger, as in tuicr's unified view.
+local function draw_stacked(hs)
+	local buf, win = S.new_buf, S.new_win
+	if not (valid_buf(buf) and valid_buf(S.old_buf) and valid_win(win)) then
+		return
+	end
+	local old = vim.api.nvim_buf_get_lines(S.old_buf, 0, -1, false)
+	local new = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+	local n = #new
+	local lang = markdown.language("", vim.bo[S.old_buf].filetype)
+	local info = vim.fn.getwininfo(win)[1]
+	local gutter, width = info.textoff, info.width - info.textoff
+	-- The part of a changed line that differs: common start and end trimmed.
+	local function changed(a, b)
+		local p = 0
+		while p < #a and p < #b and a:byte(p + 1) == b:byte(p + 1) do
+			p = p + 1
+		end
+		local q = 0
+		while q < #a - p and q < #b - p and a:byte(#a - q) == b:byte(#b - q) do
+			q = q + 1
+		end
+		return p + 1, #a - q, p + 1, #b - q -- old from, to; new from, to
+	end
+	for _, h in ipairs(hs) do
+		local os_, oc, ns_, nc = h[1], h[2], h[3], h[4]
+		local removed, strong = {}, {}
+		for k = 1, oc do
+			removed[k] = old[os_ + k - 1] or ""
+			local partner = k <= nc and new[ns_ + k - 1]
+			if partner then
+				local of, ot, nf, nt = changed(removed[k], partner)
+				strong[k] = { of, ot }
+				if nt >= nf then
+					vim.api.nvim_buf_set_extmark(buf, ns, ns_ + k - 2, nf - 1, { end_col = nt, hl_group = "ReviewAddText", priority = 120 })
+				end
+			end
+		end
+		local code = markdown.highlight(removed, lang, function(i, c)
+			local st = strong[i]
+			return (st and c >= st[1] and c <= st[2]) and "ReviewDelText" or "ReviewDel"
+		end)
+		local blank = (" "):rep(gutter)
+		local virt = { { { blank, "Normal" }, { ("@@ -%d,%d +%d,%d @@"):format(os_, oc, ns_, nc), "ReviewHunk" } } }
+		for k, chunks in ipairs(code) do
+			local num = tostring(os_ + k - 1)
+			-- as the status column lays out a line: number, space, one sign slot (2), the bar
+			local line = { { (" "):rep(math.max(0, gutter - 4 - #num)) .. num .. "   ", "LineNr" }, { "▌", "ReviewDelSign" } }
+			vim.list_extend(line, chunks)
+			table.insert(line, { (" "):rep(math.max(0, width - vim.fn.strdisplaywidth(removed[k]))), "ReviewDel" })
+			table.insert(virt, line)
+		end
+		local row = nc > 0 and ns_ - 1 or ns_ -- above a hunk's first new line, or the line after a deletion
+		if row < n then
+			vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { virt_lines = virt, virt_lines_above = true, virt_lines_leftcol = true })
+		else
+			vim.api.nvim_buf_set_extmark(buf, ns, math.max(0, n - 1), 0, { virt_lines = virt, virt_lines_leftcol = true })
+		end
+		for k = ns_, ns_ + nc - 1 do
+			vim.api.nvim_buf_set_extmark(buf, ns, k - 1, 0, { line_hl_group = "ReviewAdd" })
+			set_bar(buf, k, "▌", "ReviewAddSign")
+		end
+	end
+end
+
+-- Where each hunk starts in the new file (a deletion: the line after it).
+local function hunk_rows()
+	local rows, n = {}, valid_buf(S.new_buf) and vim.api.nvim_buf_line_count(S.new_buf) or 1
+	for _, h in ipairs(hunks()) do
+		table.insert(rows, math.max(1, math.min(n, h[4] > 0 and h[3] or h[3] + 1)))
+	end
+	return rows
+end
+
+-- Stacked: fold the unchanged code more than a few lines from any hunk, as diff mode does.
+local function fold_unchanged()
+	local n = vim.api.nvim_buf_line_count(S.new_buf)
+	local context = tonumber(vim.o.diffopt:match("context:(%d+)")) or 6
+	local keep = {}
+	for _, h in ipairs(hunks()) do
+		local from = h[4] > 0 and h[3] or h[3] + 1
+		local to = h[4] > 0 and (h[3] + h[4] - 1) or h[3]
+		for r = math.max(1, from - context), math.min(n, to + context) do
+			keep[r] = true
+		end
+	end
+	vim.api.nvim_win_call(S.new_win, function()
+		vim.wo.foldmethod, vim.wo.foldenable = "manual", true
+		vim.cmd("silent! normal! zE")
+		local start
+		for r = 1, n + 1 do
+			if r <= n and not keep[r] then
+				start = start or r
+			elseif start then
+				if r - start > 1 then
+					vim.cmd(("silent! %d,%dfold"):format(start, r - 1))
+				end
+				start = nil
+			end
+		end
+	end)
+end
+
 local draw_view -- the thread popup, redrawn with everything else (defined with it below)
 
 -- Comments follow the code they were made on, as GitLab's do: when the lines at a comment
@@ -567,6 +703,7 @@ local function render()
 		end
 	end
 	follow_code(S.threads)
+	S.bars = {}
 	local cur = cur_file()
 	-- Narrow windows still get readable lines; the rest runs off the edge like long code does.
 	local width = math.max(40, math.min(100, (valid_win(S.new_win) and vim.api.nvim_win_get_width(S.new_win) or 80) - 8))
@@ -601,9 +738,35 @@ local function render()
 	if cur and cur.status == "deleted" and valid_buf(S.new_buf) then
 		new_blocks = draw(S.new_buf, by_path[cur.path] or {}, width)
 	end
+	if stacked() then
+		-- old-side threads under the new line their old line lands on
+		local hs = hunks()
+		local moved = vim.tbl_map(function(t)
+			local line = other_line(hs, "old", t.end_line)
+			return vim.tbl_extend("force", t, { start_line = math.max(1, line), end_line = math.max(1, line) })
+		end, old)
+		if valid_buf(S.new_buf) and #moved > 0 then
+			for _, t in ipairs(moved) do
+				vim.api.nvim_buf_set_extmark(S.new_buf, ns, t.end_line - 1, 0, { virt_lines = threads.lines(t, width, folded(t), { base = project_url() }) })
+			end
+		end
+		draw_stacked(hs)
+		render_panel()
+		set_winbars()
+		draw_view()
+		return
+	end
 	local old_blocks = draw(S.old_buf, old, width)
 	if valid_buf(S.old_buf) and valid_buf(S.new_buf) then
 		local hs = hunks()
+		for _, h in ipairs(hs) do
+			for k = h[1], h[1] + h[2] - 1 do
+				set_bar(S.old_buf, k, "▌", "ReviewDelSign")
+			end
+			for k = h[3], h[3] + h[4] - 1 do
+				set_bar(S.new_buf, k, "▌", "ReviewAddSign")
+			end
+		end
 		draw_hunk_headers(hs)
 		for _, b in ipairs(new_blocks or {}) do
 			pad(S.old_buf, b.line == 0 and 0 or other_line(hs, "new", b.line), b.n)
@@ -986,14 +1149,21 @@ local function sync()
 end
 
 local function layout()
-	if not (S and valid_win(S.panel_win) and valid_win(S.old_win) and valid_win(S.new_win)) then
+	if not (S and valid_win(S.panel_win) and valid_win(S.new_win)) then
 		return
 	end
 	vim.api.nvim_win_set_width(S.panel_win, PANEL_WIDTH)
-	vim.api.nvim_win_set_width(S.old_win, math.floor((vim.o.columns - PANEL_WIDTH - 2) / 2))
+	if valid_win(S.old_win) then
+		vim.api.nvim_win_set_width(S.old_win, math.floor((vim.o.columns - PANEL_WIDTH - 2) / 2))
+	end
 end
 
-local WIN_OPTS = { "number", "relativenumber", "signcolumn", "cursorline", "foldcolumn", "wrap", "winhighlight", "fillchars", "winbar" }
+local WIN_OPTS = { "number", "relativenumber", "signcolumn", "cursorline", "foldcolumn", "wrap", "winhighlight", "fillchars", "winbar", "statuscolumn", "foldmethod", "foldenable" }
+
+-- Fold column, line number, signs (diagnostics), then the review's bar right next to the
+-- code, as in tuicr: a comment, or an added / removed line. Virtual lines get no number.
+local STATUSCOLUMN = "%C%=%{v:virtnum==0?v:lnum:''} %s%{%v:lua.require'tuicr_review'.bar()%}"
+
 
 local function style(win, side)
 	local wo = vim.wo[win]
@@ -1001,6 +1171,7 @@ local function style(win, side)
 	wo.number, wo.relativenumber, wo.signcolumn, wo.cursorline, wo.foldcolumn, wo.wrap = true, false, "yes:1", true, "1", false
 	wo.winhighlight = WINHL[side]
 	wo.fillchars = "diff:╱"
+	wo.statuscolumn = STATUSCOLUMN
 end
 
 ------------------------------------------------------------------------------- views
@@ -1045,7 +1216,9 @@ function M.open_file(i, keep)
 	end
 
 	S.old_buf = scratch(("review://%s/%s"):format(S.view.base:sub(1, 8), f.old_path or f.path), git.show(S.root, S.view.base, f.old_path), ft)
-	vim.api.nvim_win_set_buf(S.old_win, S.old_buf)
+	if valid_win(S.old_win) then
+		vim.api.nvim_win_set_buf(S.old_win, S.old_buf)
+	end
 	if f.status == "deleted" then
 		S.new_buf = scratch("review://deleted/" .. f.path, {}, ft)
 		vim.api.nvim_win_set_buf(S.new_win, S.new_buf)
@@ -1055,12 +1228,17 @@ function M.open_file(i, keep)
 		end)
 		S.new_buf = vim.api.nvim_win_get_buf(S.new_win)
 	end
-	style(S.old_win, "old")
 	style(S.new_win, "new")
-	for _, win in ipairs({ S.old_win, S.new_win }) do
-		vim.api.nvim_win_call(win, function()
-			vim.cmd("diffthis")
-		end)
+	if stacked() then
+		vim.wo[S.new_win].winhighlight = ""
+		fold_unchanged()
+	else
+		style(S.old_win, "old")
+		for _, win in ipairs({ S.old_win, S.new_win }) do
+			vim.api.nvim_win_call(win, function()
+				vim.cmd("diffthis")
+			end)
+		end
 	end
 	if not keep then
 		vim.api.nvim_set_current_win(S.new_win)
@@ -1068,11 +1246,40 @@ function M.open_file(i, keep)
 	vim.api.nvim_win_call(S.new_win, function()
 		if view then
 			vim.fn.winrestview(view)
+		elseif stacked() then
+			vim.api.nvim_win_set_cursor(0, { hunk_rows()[1] or 1, 0 })
+			vim.cmd("silent! normal! zv")
 		else
 			vim.cmd("silent! normal! gg]c")
 		end
 	end)
 	render()
+end
+
+-- Stacked <-> side by side.
+function M.toggle_layout()
+	if not S then
+		return
+	end
+	S.layout = stacked() and "side" or "stacked"
+	M.config.layout = S.layout -- the next review opens the same way
+	if stacked() then
+		if valid_win(S.old_win) then
+			vim.api.nvim_win_close(S.old_win, true)
+		end
+		S.old_win = nil
+		vim.api.nvim_win_call(S.new_win, function()
+			vim.cmd("diffoff")
+		end)
+	else
+		vim.api.nvim_win_call(S.new_win, function()
+			vim.cmd("silent! normal! zE")
+			vim.cmd("leftabove vsplit")
+			S.old_win = vim.api.nvim_get_current_win()
+		end)
+		layout()
+	end
+	M.open_file(S.cur, true)
 end
 
 -- Show the whole range (commit 0 / nil) or one commit of it. A commit's new side is a
@@ -1210,7 +1417,7 @@ local function show_made(t)
 	for i, f in ipairs(files) do
 		if f.path == t.path then
 			M.open_file(i)
-			vim.api.nvim_set_current_win(t.side == "old" and S.old_win or S.new_win)
+			vim.api.nvim_set_current_win(t.side == "old" and valid_win(S.old_win) and S.old_win or S.new_win)
 			return pcall(vim.api.nvim_win_set_cursor, 0, { m.start_line or 1, 0 })
 		end
 	end
@@ -1236,6 +1443,27 @@ function M.hunk(d)
 	if win ~= S.old_win and win ~= S.new_win then
 		win = S.new_win
 		vim.api.nvim_set_current_win(win)
+	end
+	if stacked() then
+		for _ = 1, vim.v.count1 do
+			local row, rows, target = vim.api.nvim_win_get_cursor(win)[1], hunk_rows(), nil
+			for k = d > 0 and 1 or #rows, d > 0 and #rows or 1, d do
+				if (d > 0 and rows[k] > row) or (d < 0 and rows[k] < row) then
+					target = rows[k]
+					break
+				end
+			end
+			if not target then
+				M.step(d)
+				rows = hunk_rows()
+				target = d > 0 and rows[1] or rows[#rows]
+			end
+			if target then
+				vim.api.nvim_win_set_cursor(S.new_win, { target, 0 })
+				vim.cmd("silent! normal! zv")
+			end
+		end
+		return
 	end
 	for _ = 1, vim.v.count1 do
 		local before = vim.api.nvim_win_get_cursor(win)[1]
@@ -1407,8 +1635,11 @@ start = function(root, base, used, mr)
 	if not vim.o.diffopt:find("inline") then
 		pcall(vim.opt.diffopt.append, vim.opt.diffopt, "inline:char") -- 0.12+
 	end
-	vim.cmd("leftabove vsplit")
-	S.old_win = vim.api.nvim_get_current_win()
+	S.layout = M.config.layout
+	if not stacked() then
+		vim.cmd("leftabove vsplit")
+		S.old_win = vim.api.nvim_get_current_win()
+	end
 	vim.cmd("topleft " .. PANEL_WIDTH .. "vsplit")
 	S.panel_win = vim.api.nvim_get_current_win()
 	S.panel_buf = vim.api.nvim_create_buf(false, true)
@@ -1442,6 +1673,22 @@ local function teardown(review)
 		end
 	end
 	if review.worktree then
+		-- Nothing may be left standing in the directory about to go (a dead cwd breaks nvim).
+		local function inside(dir)
+			return dir and dir:sub(1, #review.worktree) == review.worktree
+		end
+		for _, win in ipairs(vim.api.nvim_list_wins()) do
+			local tab = vim.api.nvim_tabpage_get_number(vim.api.nvim_win_get_tabpage(win))
+			local ok, cwd = pcall(vim.fn.getcwd, win, tab)
+			if ok and inside(cwd) then
+				vim.api.nvim_win_call(win, function()
+					vim.cmd.lcd(vim.fn.fnameescape(review.root))
+				end)
+			end
+		end
+		if inside(vim.uv.cwd()) then
+			vim.fn.chdir(review.root)
+		end
 		for _, client in ipairs(vim.lsp.get_clients()) do
 			if client.root_dir and client.root_dir:sub(1, #review.worktree) == review.worktree then
 				client:stop()
@@ -1461,6 +1708,7 @@ local function teardown(review)
 		else -- the only tab: keep the file you were on, drop the panel and old side
 			if valid_win(review.new_win) then
 				vim.api.nvim_set_current_win(review.new_win)
+				vim.cmd("silent! normal! zE")
 				for o, v in pairs(review.saved.win) do
 					vim.wo[review.new_win][o] = v
 				end
@@ -2314,7 +2562,7 @@ local function goto_thread(t)
 			if i ~= S.cur then
 				M.open_file(i)
 			end
-			vim.api.nvim_set_current_win(t.side == "old" and S.old_win or S.new_win)
+			vim.api.nvim_set_current_win(t.side == "old" and valid_win(S.old_win) and S.old_win or S.new_win)
 			return pcall(vim.api.nvim_win_set_cursor, 0, { t.end_line or 1, 0 })
 		end
 	end
@@ -2395,7 +2643,7 @@ function M.focus(d)
 	if not S then
 		return
 	end
-	local order = { S.panel_win, S.old_win, S.new_win }
+	local order = vim.tbl_filter(valid_win, { S.panel_win, S.old_win, S.new_win })
 	local at = 0
 	for i, w in ipairs(order) do
 		if w == vim.api.nvim_get_current_win() then
@@ -2412,7 +2660,7 @@ end
 local HELP = {
 	{ "Navigation", { "next_hunk", "prev_hunk", "next_file", "prev_file", "next_comment", "prev_comment", "next_commit", "prev_commit", "versions", "made", "focus_next", "focus_prev" } },
 	{ "Comments", { "comment", "file_comment", "note", "thread", "reply", "edit", "delete", "fold", "threads", "open_links" } },
-	{ "Review", { "reviewed", "refresh", "send", "close", "help" } },
+	{ "Review", { "layout", "reviewed", "refresh", "send", "close", "help" } },
 	{ "GitLab", { "publish", "resolve", "react", "upvote" } },
 }
 
@@ -2672,6 +2920,7 @@ ACTIONS = {
 	refresh = { fn = function() refresh(true) end, desc = "Reload comments and GitLab threads" },
 	focus_next = { fn = function() M.focus(1) end, desc = "Next pane (panel, old, new)" },
 	focus_prev = { fn = function() M.focus(-1) end, desc = "Previous pane" },
+	layout = { fn = M.toggle_layout, desc = "Stacked / side by side (like tuicr's :diff)" },
 	versions = { fn = M.versions, desc = "Changes since an earlier version (MR versions, or HEADs seen)" },
 	made = { fn = M.made, desc = "The code as it was when the thread here was made" },
 	thread = { fn = M.thread_view, desc = "Open the thread here: move through its comments and act on each" },
@@ -2685,6 +2934,7 @@ ACTIONS = {
 
 function M.setup(opts)
 	opts = opts or {}
+	M.config.layout = opts.layout or M.config.layout
 	M.config.keys = vim.tbl_extend("force", M.config.keys, opts.keys or {})
 	if opts.leader == false then
 		M.config.leader = {}
