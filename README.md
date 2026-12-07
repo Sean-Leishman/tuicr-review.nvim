@@ -44,11 +44,12 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `c` | Comment on the line, or the visual selection. The side is the window you are in | `c` |
 | `C` | Comment on the file | `C` |
 | `;c` | Comment on the whole review | `;c` |
-| `a` | Reply to the thread at the cursor (a local thread, or a GitLab one) | |
+| `a` | Reply to the thread at the cursor: yours, an agent's, or a GitLab one. Put the cursor on the code line the thread hangs under | |
 | `dd` | Delete your comment at the cursor (a picker when there are several) | `dd` |
 | `x` | Resolve / reopen the GitLab thread at the cursor | |
 | `za` | Fold / unfold the thread (resolved threads start folded) | |
 | `m` / `M` | Next / previous comment, on into the next file | `m` / `M` |
+| `]` / `[` | Next / previous hunk, on into the next / previous file | `]` / `[` |
 | `}` / `{` | Next / previous file | `}` / `{` |
 | `)` / `(` | Next / previous commit; past the last comes the whole range | `)` / `(` |
 | `r` | Toggle the file reviewed (stored in the tuicr session) | `r` |
@@ -60,8 +61,9 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `q` | Close the review | (`:q`) |
 | `?` | Key help | `?` |
 
-Hunks are vim's own `]c` / `[c`, and `<C-w>h` / `<C-w>l` move between panes too. Vim motions,
-search and every LSP key (`gd`, `gr`, `K`, ...) work as usual. Keys that would edit are blocked
+`<C-w>h` / `<C-w>l` move between panes too. Vim motions, search and every LSP key (`gd`,
+`gr`, `K`, ...) work as usual; `]` and `[` are taken whole, so `]d`-style maps are not
+available inside the review windows. Keys that would edit are blocked
 in the review windows; open the file in another tab to change it. In the panel, `<CR>` opens
 the file, commit or general thread under the cursor.
 
@@ -118,8 +120,10 @@ Key names are the ones in `require("tuicr_review").config`.
   show them: a review started in nvim stays in nvim. Reviewed marks are the session's own
   `reviewed` field; deleting the last comment keeps the file.
 - **Commits:** the range's commits come from `git log base..HEAD` (with jj change ids). Picking
-  one shows exactly its diff, and its new side comes from a detached `git worktree` at that
-  commit under `stdpath("cache")/review/worktrees/`: real files, so LSP attaches. A plain
+  one shows exactly its diff. Its new side is a checkout you already have at that commit
+  with no changes (your own, usually for the last commit, or any `git worktree`), else a
+  detached `git worktree` of the plugin's under `stdpath("cache")/review/worktrees/`: real
+  files either way, so LSP attaches. The range view always uses your checkout. A plain
   `git show` buffer would be instant but has no LSP, and checking the commit out in your own
   tree would touch your work. There is one worktree per repo, moved from commit to commit, so
   the language server starts once (a large project pays one extra index). Closing the review
@@ -129,6 +133,9 @@ Key names are the ones in `require("tuicr_review").config`.
   GitLab against that commit's diff.
 - **Threads:** a reply is a comment at the same anchor (what agents do already), so a thread
   is every comment on one spot, oldest first. Agent comments are marked `ai-generated`.
+  Once your comment is on GitLab, its discussion's replies appear in your thread, `a` answers
+  in that discussion and `x` resolves it. Replies you write before publishing go up with the
+  comment as one note.
 - **MR checkout:** fetches `refs/merge-requests/N/head` (so MRs from forks work) and the target
   branch. Git switches to a local branch named like the source branch, never moving an
   existing one. jj runs `jj new <head>`; jj imports the fetched refs itself.

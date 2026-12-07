@@ -146,10 +146,18 @@ function M.commits(root, base, head)
 	return list
 end
 
--- A detached worktree at `sha`, outside the repo, for reviewing one commit with real files
--- (so LSP attaches). One per repo, moved between commits so the language server is reused.
+-- A checkout of `sha` for reviewing one commit with real files (so LSP attaches).
+-- Returns dir, err, ours. A checkout you already have at that commit with no changes (your
+-- own, or another worktree) is used as it is. Otherwise a detached worktree of ours, one per
+-- repo, moved between commits so its language server is reused.
 function M.worktree(root, sha)
+	local list = M.git(root, { "worktree", "list", "--porcelain" }) or ""
 	local dir = vim.fn.stdpath("cache") .. "/review/worktrees/" .. vim.fn.sha256(root):sub(1, 12)
+	for path, head in list:gmatch("worktree ([^\n]+)\nHEAD (%x+)") do
+		if head == sha and path ~= dir and vim.system({ "git", "-C", path, "diff", "--quiet", "HEAD" }):wait().code == 0 then
+			return path, nil, false
+		end
+	end
 	if not vim.uv.fs_stat(dir .. "/.git") then
 		vim.fn.mkdir(vim.fn.fnamemodify(dir, ":h"), "p")
 		M.git(root, { "worktree", "prune" })
@@ -157,13 +165,13 @@ function M.worktree(root, sha)
 		if err then
 			return nil, "git worktree add: " .. err
 		end
-		return dir
+		return dir, nil, true
 	end
 	local _, err = M.git(dir, { "checkout", "--detach", "--force", sha })
 	if err then
 		return nil, "git checkout in worktree: " .. err
 	end
-	return dir
+	return dir, nil, true
 end
 
 function M.remove_worktree(root, dir)
