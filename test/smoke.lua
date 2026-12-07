@@ -455,6 +455,11 @@ vim.api.nvim_win_set_cursor(0, { 1, 0 })
 vim.api.nvim_feedkeys("]", "x", false)
 local row = vim.api.nvim_win_get_cursor(0)[1]
 check(row > 1 and vim.api.nvim_buf_get_extmarks(sbuf, ns, { row - 1, 0 }, { row - 1, -1 }, { details = true })[1] ~= nil, "] goes to a hunk")
+vim.cmd("1,2fold") -- the file is too short for the review to fold any of it
+local folded_row = vim.fn.foldclosed(1) ~= -1 and 1 or nil
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.api.nvim_feedkeys("za", "x", false)
+check(folded_row and vim.fn.foldclosed(folded_row) == -1, "za on code without a thread opens the fold")
 vim.api.nvim_feedkeys(";d", "x", false)
 check(wins().new ~= nil, ";d again: side by side")
 review.close()

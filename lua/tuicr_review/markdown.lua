@@ -121,8 +121,9 @@ local function wrap(segs, width, hl, lead)
 end
 
 -- Treesitter-highlighted chunks for lines of code in `lang` (nil: no syntax), each character
--- on the background bg(line, col) gives (a group, or nil for none).
-function M.highlight(lines, lang, bg)
+-- on the background bg(line, col) gives (a group, or nil for none). Without a treesitter
+-- query, fallback(line) may give the groups per column instead (vim's regex syntax).
+function M.highlight(lines, lang, bg, fallback)
 	local groups = {}
 	for i, l in ipairs(lines) do
 		groups[i] = {}
@@ -133,6 +134,13 @@ function M.highlight(lines, lang, bg)
 	local code = table.concat(lines, "\n")
 	local ok, parser = pcall(vim.treesitter.get_string_parser, code, lang or "")
 	local query = lang and ok and vim.treesitter.query.get(lang, "highlights")
+	if not query and fallback then
+		for i in ipairs(lines) do
+			for c, g in pairs(fallback(i) or {}) do
+				groups[i][c] = g
+			end
+		end
+	end
 	if query then
 		local tree = parser:parse()[1]
 		for id, node in query:iter_captures(tree:root(), code, 0, -1) do
