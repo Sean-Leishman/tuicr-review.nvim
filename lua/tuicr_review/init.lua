@@ -997,7 +997,8 @@ local WIN_OPTS = { "number", "relativenumber", "signcolumn", "cursorline", "fold
 
 local function style(win, side)
 	local wo = vim.wo[win]
-	wo.number, wo.relativenumber, wo.signcolumn, wo.cursorline, wo.foldcolumn, wo.wrap = true, false, "yes:1", true, "0", false
+	-- The fold column marks the unchanged code diff mode folds away, open (-) or shut (+).
+	wo.number, wo.relativenumber, wo.signcolumn, wo.cursorline, wo.foldcolumn, wo.wrap = true, false, "yes:1", true, "1", false
 	wo.winhighlight = WINHL[side]
 	wo.fillchars = "diff:╱"
 end
