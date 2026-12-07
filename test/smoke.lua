@@ -2,7 +2,7 @@
 -- the session file tuicr reads, and the requests sent to (fake) GitLab.
 local function run()
 local review = require("tuicr_review")
-review.setup()
+review.setup({ layout = "side" }) -- the stacked view has its own checks at the end
 local ns = vim.api.nvim_get_namespaces().tuicr_review
 local repo = vim.fn.getcwd()
 local failures = 0
@@ -364,7 +364,7 @@ check(#vim.api.nvim_list_tabpages() == 1 and vim.bo[fbuf].modifiable and vim.fn.
 vim.cmd("Review main")
 vim.api.nvim_set_current_win(wins().new)
 package.loaded.tuicr_review = nil
-require("tuicr_review").setup()
+require("tuicr_review").setup({ layout = "side" })
 vim.cmd("ReviewClose")
 check(#vim.api.nvim_list_tabpages() == 1 and vim.bo[fbuf].modifiable and vim.fn.maparg("c", "n", false, true).buffer ~= 1
 	and #vim.tbl_filter(function(b) return vim.api.nvim_buf_get_name(b):find("^review://") end, vim.api.nvim_list_bufs()) == 0,
@@ -430,6 +430,33 @@ wait(function()
 	return panel_text():find("base " .. new_base, 1, true) ~= nil
 end, "a rebase onto main moves the review's base")
 check(virt_text(vim.api.nvim_win_get_buf(wins().new)):find("about x7", 1, true) ~= nil, "and the comments are still there")
+review.close()
+
+-- Stacked: one diff window, removed lines above their place, added lines marked.
+vim.cmd("Review main")
+vim.api.nvim_feedkeys(";d", "x", false)
+w = wins()
+check(w.new == nil and w.old ~= nil, ";d stacks the diff into one window")
+local sbuf = vim.api.nvim_win_get_buf(w.old) -- the only diff window sorts second
+local removed, added = false, false
+for _, m in ipairs(vim.api.nvim_buf_get_extmarks(sbuf, ns, 0, -1, { details = true })) do
+	for _, l in ipairs(m[4].virt_lines or {}) do
+		if l[2] and l[2][1] == "▌" and l[2][2] == "ReviewDelSign" then
+			removed = true
+		end
+	end
+	if m[4].line_hl_group == "ReviewAdd" then
+		added = true
+	end
+end
+check(removed and added, "removed lines drawn above their place, added lines marked")
+vim.api.nvim_set_current_win(w.old)
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.api.nvim_feedkeys("]", "x", false)
+local row = vim.api.nvim_win_get_cursor(0)[1]
+check(row > 1 and vim.api.nvim_buf_get_extmarks(sbuf, ns, { row - 1, 0 }, { row - 1, -1 }, { details = true })[1] ~= nil, "] goes to a hunk")
+vim.api.nvim_feedkeys(";d", "x", false)
+check(wins().new ~= nil, ";d again: side by side")
 review.close()
 
 say(failures == 0 and "all passed" or (failures .. " failed"))
