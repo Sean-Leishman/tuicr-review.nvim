@@ -154,6 +154,13 @@ wait(function()
 end, "a second c on the line starts its own thread")
 pick = "second point"
 vim.api.nvim_feedkeys("a", "x", false)
+local shown = false
+for _, win in ipairs(vim.api.nvim_list_wins()) do
+	if win ~= vim.api.nvim_get_current_win() and vim.api.nvim_win_get_config(win).relative ~= "" then
+		shown = shown or table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(win), 0, -1, false), "\n"):find("second point on line 5", 1, true) ~= nil
+	end
+end
+check(shown, "the reply box shows the thread above it")
 type_comment("reply to the second")
 wait(function()
 	local text = virt_text(fbuf)
