@@ -255,6 +255,61 @@ end
 
 ------------------------------------------------------------------------------- drafts, publish
 
+function M.edit_note(root, mr, note_id, body)
+	return M.api(root, "PUT", mr_path(mr, "/notes/" .. note_id), { body = body })
+end
+
+function M.edit_draft(root, mr, draft_id, note)
+	return M.api(root, "PUT", mr_path(mr, "/draft_notes/" .. draft_id), { note = note })
+end
+
+-- Emoji reactions, on a note or (note_id nil) on the MR itself. Toggles yours.
+function M.toggle_award(root, mr, note_id, name, me)
+	local base = mr_path(mr, (note_id and ("/notes/" .. note_id) or "") .. "/award_emoji")
+	local awards, err = M.api(root, "GET", base)
+	if not awards then
+		return nil, err
+	end
+	for _, a in ipairs(awards) do
+		if a.name == name and a.user and a.user.username == me then
+			return M.api(root, "DELETE", base .. "/" .. a.id)
+		end
+	end
+	return M.api(root, "POST", base, { name = name })
+end
+
+-- Every reaction on the MR and its notes in one GraphQL call:
+-- { mr = { {name, user} }, notes = { [note id] = { {name, user} } } }.
+function M.reactions(root, mr)
+	local path = (mr.web_url or ""):match("^https?://[^/]+/(.-)/%-/merge_requests/")
+	if not path then
+		return nil, "no project path in the MR's URL"
+	end
+	local q = "query($path: ID!, $iid: String!) { project(fullPath: $path) { mergeRequest(iid: $iid) {"
+		.. " awardEmoji { nodes { name user { username } } }"
+		.. " notes(first: 100) { nodes { id awardEmoji { nodes { name user { username } } } } } } } }"
+	local out, err = M.api(root, "POST", "graphql", { query = q, variables = { path = path, iid = tostring(mr.iid) } })
+	local m = out and out.data and out.data.project and out.data.project.mergeRequest
+	if not m then
+		return nil, err or "no MR in the GraphQL reply"
+	end
+	local function list(nodes)
+		local l = {}
+		for _, a in ipairs(nodes or {}) do
+			table.insert(l, { name = a.name, user = a.user and a.user.username })
+		end
+		return l
+	end
+	local res = { mr = list(m.awardEmoji and m.awardEmoji.nodes), notes = {} }
+	for _, n in ipairs(m.notes and m.notes.nodes or {}) do
+		local id = tonumber((n.id or ""):match("(%d+)$"))
+		if id then
+			res.notes[id] = list(n.awardEmoji and n.awardEmoji.nodes)
+		end
+	end
+	return res
+end
+
 -- Your GitLab username, so your own notes read "you".
 function M.me(root)
 	local user = M.api(root, "GET", "user")

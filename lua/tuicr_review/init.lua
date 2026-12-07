@@ -25,7 +25,10 @@ M.config = {
 		note = ";c", -- comment on the whole review
 		delete = "dd",
 		reply = "a",
-		resolve = "x", -- GitLab threads
+		edit = "i",
+		resolve = "x",
+		react = ";r", -- GitLab threads
+		upvote = ";+", -- the MR
 		fold = "za",
 		next_comment = "m",
 		prev_comment = "M",
@@ -323,6 +326,10 @@ local function render_panel()
 	if S.mr then
 		add(("MR !%d %s"):format(S.mr.iid, S.mr.title or ""), "ReviewHeader")
 		add(("@%s %s → %s"):format(S.mr.author or "?", S.mr.source_branch or "?", S.mr.target_branch or "?"), "ReviewMeta")
+		local reactions = threads.reaction_text(S.mr_reactions)
+		if reactions ~= "" then
+			add(reactions)
+		end
 	else
 		add("Review " .. (S.spec ~= "" and S.spec or "working tree"), "ReviewHeader")
 		add("base " .. S.base:sub(1, 8), "ReviewMeta")
@@ -454,7 +461,8 @@ local function render()
 		remote = S.remote,
 		delivered = S.delivered,
 		posted = S.gl.posted,
-		parents = S.parents,
+		parents = S.thread_state.parents,
+		resolved = S.thread_state.resolved,
 		linked = S.linked,
 		mr = S.mr,
 	})
@@ -541,6 +549,8 @@ local function load_remote()
 		return t
 	end
 	S.me = S.me or gitlab.me(root)
+	local reactions = gitlab.reactions(root, mr) or { mr = {}, notes = {} }
+	S.mr_reactions = reactions.mr
 	local discussions, err = gitlab.discussions(root, mr)
 	if not discussions then
 		notify("GitLab: " .. err, vim.log.levels.WARN)
@@ -552,22 +562,46 @@ local function load_remote()
 		local first = notes[1]
 		if first then
 			local body = vim.trim(first.body or "")
-			local own
+			-- Your comment as posted, after a `file:line` quote, or with your replies after it.
+			local own = mine[body] or mine[body:match("^`[^\n]*`\n\n(.*)$") or ""]
 			for text, id in pairs(mine) do
-				-- as posted, quoted (`file:line` first), or with your replies after it
-				if body == text or vim.endswith(body, "\n\n" .. text) or vim.startswith(body, text .. "\n\n") then
+				if not own and vim.startswith(body, text .. "\n\n") then
 					own = id
 				end
 			end
 			local replies = {}
 			for i, n in ipairs(notes) do
 				local name = n.author.username == S.me and "you" or ("@" .. n.author.username)
-				replies[i] = { kind = "remote", author = name, body = n.body, time = n.created_at, tags = {} }
+				replies[i] = {
+					kind = "remote",
+					author = name,
+					body = n.body,
+					time = n.created_at,
+					tags = {},
+					note_id = n.id,
+					reactions = reactions.notes[n.id],
+				}
 			end
 			if own then -- your comment: shown as your local thread, with GitLab's replies in it
-				linked[own] = { id = d.id, resolvable = first.resolvable, resolved = first.resolved, replies = vim.list_slice(replies, 2) }
+				linked[own] = {
+					id = d.id,
+					note_id = first.id,
+					body = first.body,
+					reactions = reactions.notes[first.id],
+					resolvable = first.resolvable,
+					resolved = first.resolved,
+					replies = vim.list_slice(replies, 2),
+				}
 			else
-				local t = { key = "gl:" .. d.id, id = d.id, remote = true, resolvable = first.resolvable, resolved = first.resolved, notes = replies }
+				local t = {
+					key = "gl:" .. d.id,
+					id = d.id,
+					note_id = first.id,
+					remote = true,
+					resolvable = first.resolvable,
+					resolved = first.resolved,
+					notes = replies,
+				}
 				table.insert(remote, anchor(t, first.position))
 			end
 		end
@@ -604,7 +638,7 @@ local function refresh(with_remote)
 			return (a.created_at or "") < (b.created_at or "")
 		end)
 		S.meta = session.meta(S.session)
-		S.parents = session.parents(S.session)
+		S.thread_state = session.thread_state(S.session)
 		for _, c in ipairs(list) do
 			c.commit = S.meta.commit[c.id]
 		end
@@ -621,7 +655,7 @@ end
 local function watch()
 	S.timer = vim.uv.new_timer()
 	S.timer:start(1000, 1000, function()
-		vim.schedule(function()
+		vim.schedule(M.guard(function()
 			if not S then
 				return
 			end
@@ -631,7 +665,7 @@ local function watch()
 				S.mtime = m
 				refresh()
 			end
-		end)
+		end))
 	end)
 end
 
@@ -665,7 +699,7 @@ local function activate(buf)
 			local prev = vim.fn.maparg(lhs, mode, false, true)
 			table.insert(st.maps, { mode = mode, lhs = lhs, prev = (prev.buffer == 1) and prev or nil })
 		end
-		vim.keymap.set(mode, lhs, fn, { buffer = buf, nowait = true, desc = desc })
+		vim.keymap.set(mode, lhs, M.guard(fn), { buffer = buf, nowait = true, desc = desc })
 	end
 	if buf ~= S.panel_buf then
 		for _, lhs in ipairs(BLOCK) do
@@ -684,6 +718,13 @@ local function activate(buf)
 	if buf == S.panel_buf then
 		map("n", "<CR>", M.panel_select, "Open file, commit or thread")
 	end
+	-- Enough to undo this even if the review's own state is lost (see leftovers()).
+	vim.b[buf].tuicr_review_ro = {
+		modifiable = st.modifiable,
+		maps = vim.tbl_map(function(m)
+			return { m.mode, m.lhs }
+		end, st.maps),
+	}
 end
 
 local function deactivate(buf)
@@ -695,6 +736,7 @@ local function deactivate(buf)
 	if not valid_buf(buf) then
 		return
 	end
+	vim.b[buf].tuicr_review_ro = nil
 	if buf ~= S.panel_buf then
 		vim.bo[buf].modifiable = st.modifiable
 	end
@@ -987,7 +1029,7 @@ start = function(root, base, used, mr)
 		meta = session.meta(path),
 		folded = {},
 		linked = {},
-		parents = {},
+		thread_state = { parents = {}, resolved = {} },
 		active = {},
 		gl = gl,
 		mr = mr,
@@ -1008,6 +1050,8 @@ start = function(root, base, used, mr)
 		vim.cmd("tabnew")
 	end
 	S.tab = vim.api.nvim_get_current_tabpage()
+	vim.t.tuicr_review = true
+	vim.g.tuicr_review_diffopt = vim.g.tuicr_review_diffopt or vim.o.diffopt
 	S.new_win = vim.api.nvim_get_current_win()
 	S.saved = { diffopt = vim.o.diffopt, win = {} }
 	for _, o in ipairs(WIN_OPTS) do
@@ -1036,25 +1080,13 @@ start = function(root, base, used, mr)
 	refresh(true)
 end
 
--- keep_nvim: only clean up, even in popup mode (the tab is already gone, or a new review
--- replaces this one).
-function M.close(keep_nvim)
-	if not S then
-		return
-	end
-	if popup_mode() and not keep_nvim then
-		return vim.cmd("confirm qa")
-	end
-	local review = S
-	for buf in pairs(review.active) do
-		deactivate(buf)
-	end
-	S = nil
+local function teardown(review)
 	if review.timer then
 		review.timer:stop()
 		review.timer:close()
 	end
 	vim.o.diffopt = review.saved.diffopt
+	vim.g.tuicr_review_diffopt = nil
 	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
 		if vim.api.nvim_buf_is_valid(buf) then
 			vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
@@ -1074,6 +1106,7 @@ function M.close(keep_nvim)
 		git.remove_worktree(review.root, review.worktree)
 	end
 	if review.tab and vim.api.nvim_tabpage_is_valid(review.tab) then
+		vim.t[review.tab].tuicr_review = nil
 		for _, win in ipairs(vim.api.nvim_tabpage_list_wins(review.tab)) do
 			vim.api.nvim_win_call(win, function()
 				vim.cmd("diffoff")
@@ -1093,9 +1126,94 @@ function M.close(keep_nvim)
 	end
 end
 
+-- Whatever a review left behind, found by its markers alone: read-only buffers and their
+-- keys, review:// buffers, comment marks, the review tab, diffopt. Safe to run any time.
+local function leftovers()
+	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+		if vim.api.nvim_buf_is_valid(buf) then
+			local ro = vim.b[buf].tuicr_review_ro
+			if ro then
+				pcall(function()
+					vim.bo[buf].modifiable = ro.modifiable
+				end)
+				for _, m in ipairs(ro.maps or {}) do
+					pcall(vim.keymap.del, m[1], m[2], { buffer = buf })
+				end
+				vim.b[buf].tuicr_review_ro = nil
+			end
+			pcall(vim.api.nvim_buf_clear_namespace, buf, ns, 0, -1)
+			if vim.api.nvim_buf_get_name(buf):find("^review://") then
+				pcall(vim.api.nvim_buf_delete, buf, { force = true })
+			end
+		end
+	end
+	for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+		if vim.api.nvim_tabpage_is_valid(tab) and vim.t[tab].tuicr_review then
+			vim.t[tab].tuicr_review = nil
+			for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+				pcall(vim.api.nvim_win_call, win, function()
+					vim.cmd("diffoff")
+					vim.wo.winbar = ""
+				end)
+			end
+			if #vim.api.nvim_list_tabpages() > 1 then
+				pcall(vim.cmd.tabclose, vim.api.nvim_tabpage_get_number(tab))
+			else
+				vim.api.nvim_set_current_tabpage(tab)
+				vim.cmd("silent! only")
+			end
+		end
+	end
+	if vim.g.tuicr_review_diffopt then
+		vim.o.diffopt = vim.g.tuicr_review_diffopt
+		vim.g.tuicr_review_diffopt = nil
+	end
+end
+
+-- Close the review. Always gets you out: every step is guarded, and a sweep by markers
+-- removes what is left even when the review's state is broken or gone.
+-- keep_nvim: only clean up, even in popup mode (the tab is already gone, or a new review
+-- replaces this one).
+function M.close(keep_nvim)
+	if S and popup_mode() and not keep_nvim then
+		return vim.cmd("confirm qa")
+	end
+	local review = S
+	if review then
+		for buf in pairs(review.active) do
+			pcall(deactivate, buf)
+		end
+	end
+	S = nil
+	if review then
+		local ok, err = pcall(teardown, review)
+		if not ok then
+			notify("Closing the review hit an error (" .. tostring(err) .. "); cleaned up the rest", vim.log.levels.WARN)
+		end
+	end
+	leftovers()
+end
+
+-- A review error is reported once, with the way out, instead of on every keypress or redraw.
+local error_shown = false
+function M.guard(fn)
+	return function(...)
+		local ok, err = pcall(fn, ...)
+		if not ok then
+			if not error_shown then
+				error_shown = true
+				notify(("Review error: %s\n:ReviewClose gets you out of the review"):format(err), vim.log.levels.ERROR)
+				vim.defer_fn(function()
+					error_shown = false
+				end, 5000)
+			end
+		end
+	end
+end
+
 ------------------------------------------------------------------------------- comments
 
-local function input(title, on_submit)
+local function input(title, on_submit, initial)
 	local buf = vim.api.nvim_create_buf(false, true)
 	vim.bo[buf].buftype = "acwrite"
 	vim.bo[buf].bufhidden = "wipe"
@@ -1113,6 +1231,10 @@ local function input(title, on_submit)
 		footer = " :w / <C-s> submit · q cancel ",
 		footer_pos = "right",
 	})
+	if initial then
+		vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(initial, "\n", { plain = true }))
+		vim.bo[buf].modified = false
+	end
 	vim.wo[win].wrap = true
 	vim.wo[win].winhighlight = FLOAT_WINHL
 	vim.wo[win].cursorline = false -- a float inherits the review window's, which reads as a dark bar
@@ -1134,7 +1256,12 @@ local function input(title, on_submit)
 		vim.bo[buf].modified = false
 		vim.api.nvim_win_close(win, true)
 	end, { buffer = buf, nowait = true })
-	vim.cmd("startinsert")
+	if initial then
+		vim.api.nvim_win_set_cursor(win, { vim.api.nvim_buf_line_count(buf), 0 })
+		vim.cmd("startinsert!")
+	else
+		vim.cmd("startinsert")
+	end
 end
 
 local function need_review()
@@ -1337,15 +1464,154 @@ local function reply_to(t)
 	end)
 end
 
+-- GitLab threads resolve on GitLab; a thread only you and the agent see is marked resolved
+-- beside the session.
 local function resolve(t)
-	if not (t.id and t.resolvable) then
-		return notify("Only threads on GitLab can be resolved (publish yours first)")
+	S.folded[t.key] = nil
+	if t.id then
+		if not t.resolvable then
+			return notify("GitLab does not let this thread be resolved")
+		end
+		local _, err = gitlab.resolve(S.root, S.mr, t.id, not t.resolved)
+		if err then
+			return notify("GitLab: " .. err, vim.log.levels.ERROR)
+		end
+		return refresh(true)
 	end
-	local _, err = gitlab.resolve(S.root, S.mr, t.id, not t.resolved)
+	local first = t.key:match("^t:(.+)")
+	if not first then
+		return notify("A GitLab draft: publish it first")
+	end
+	session.set_resolved(S.session, first, not t.resolved)
+	refresh()
+end
+
+-- Your notes in these threads: local comments, and replies you posted on GitLab.
+local function own_notes(list)
+	local out = {}
+	for _, t in ipairs(list) do
+		for _, n in ipairs(t.notes) do
+			if (n.mine and n.id) or (n.note_id and n.author == "you") then
+				table.insert(out, { note = n, thread = t })
+			end
+		end
+	end
+	return out
+end
+
+-- The text of a GitLab note with your old words swapped for the new ones, so a quote
+-- (`file:line`) or replies posted with it stay.
+local function swap(body, old, new)
+	local from, to = (body or ""):find(old, 1, true)
+	if not from then
+		return new
+	end
+	return body:sub(1, from - 1) .. new .. body:sub(to + 1)
+end
+
+local function edit_note(item, text)
+	local n, t = item.note, item.thread
+	if not n.id then -- a reply you posted on GitLab
+		local _, err = gitlab.edit_note(S.root, S.mr, n.note_id, text)
+		if err then
+			return notify("GitLab: " .. err, vim.log.levels.ERROR)
+		end
+		return refresh(true)
+	end
+	local posted = S.gl.posted[n.id]
+	if posted and posted.published then -- on GitLab, in its thread's first note
+		if not t.note_id then
+			return notify("Not found on GitLab yet: press R and try again", vim.log.levels.WARN)
+		end
+		local _, err = gitlab.edit_note(S.root, S.mr, t.note_id, swap(t.gl_body, n.body, text))
+		if err then
+			return notify("GitLab: " .. err, vim.log.levels.ERROR)
+		end
+	elseif posted then -- still a GitLab draft
+		local body
+		for _, d in ipairs(gitlab.drafts(S.root, S.mr) or {}) do
+			if d.id == posted.draft_id then
+				body = d.note
+			end
+		end
+		local _, err = gitlab.edit_draft(S.root, S.mr, posted.draft_id, swap(body, n.body, text))
+		if err then
+			return notify("GitLab: " .. err, vim.log.levels.ERROR)
+		end
+	end
+	local ok, err = session.set_content(S.session, n.id, text)
+	if not ok then
+		return notify(err, vim.log.levels.ERROR)
+	end
+	refresh(posted ~= nil)
+end
+
+function M.edit()
+	if not need_review() then
+		return
+	end
+	local items = own_notes(threads_here())
+	local function go(item)
+		input("edit", function(text)
+			edit_note(item, text)
+		end, item.note.body)
+	end
+	if #items == 0 then
+		return notify("None of your comments here")
+	elseif #items == 1 then
+		return go(items[1])
+	end
+	vim.ui.select(items, {
+		prompt = "Edit comment",
+		format_item = function(item)
+			return ("%s: %s"):format(item.note.author, (item.note.body:gsub("\n", " ")))
+		end,
+	}, function(item)
+		if item then
+			go(item)
+		end
+	end)
+end
+
+local function react_to(t)
+	if not t.note_id then
+		return notify("Only threads on GitLab take reactions (publish yours first)")
+	end
+	vim.ui.select(threads.EMOJI, {
+		prompt = "React",
+		format_item = function(e)
+			return e[2] .. "  " .. e[1]
+		end,
+	}, function(e)
+		if not e then
+			return
+		end
+		local _, err = gitlab.toggle_award(S.root, S.mr, t.note_id, e[1], S.me)
+		if err then
+			return notify("GitLab: " .. err, vim.log.levels.ERROR)
+		end
+		refresh(true)
+	end)
+end
+
+function M.react()
+	if need_review() then
+		pick_thread(threads_here(), "React to", react_to)
+	end
+end
+
+-- 👍 on the MR itself; again to take it back.
+function M.upvote()
+	if not need_review() then
+		return
+	end
+	if not S.mr then
+		return notify("Not reviewing a merge request (:ReviewMR)")
+	end
+	local _, err = gitlab.toggle_award(S.root, S.mr, nil, "thumbsup", S.me or gitlab.me(S.root))
 	if err then
 		return notify("GitLab: " .. err, vim.log.levels.ERROR)
 	end
-	S.folded[t.key] = nil
 	refresh(true)
 end
 
@@ -1553,30 +1819,44 @@ function M.focus(d)
 	end
 end
 
-local HELP_ORDER = {
-	"comment", "file_comment", "note", "reply", "delete", "resolve", "fold", "next_comment", "prev_comment",
-	"next_hunk", "prev_hunk", "next_file", "prev_file", "next_commit", "prev_commit", "reviewed", "threads", "refresh",
-	"focus_next", "focus_prev", "send", "publish", "close", "help",
+-- Sections like tuicr's `?`.
+local HELP = {
+	{ "Navigation", { "next_hunk", "prev_hunk", "next_file", "prev_file", "next_comment", "prev_comment", "next_commit", "prev_commit", "focus_next", "focus_prev" } },
+	{ "Comments", { "comment", "file_comment", "note", "reply", "edit", "delete", "fold", "threads" } },
+	{ "Review", { "reviewed", "refresh", "send", "close", "help" } },
+	{ "GitLab", { "publish", "resolve", "react", "upvote" } },
 }
 
 function M.help()
-	local lines = { "Review keys (in the review's windows)", "" }
-	for name in pairs(M.config.keys) do
-		if not vim.tbl_contains(HELP_ORDER, name) then
-			table.insert(HELP_ORDER, name)
+	local lines, seen = { "Review keys, in the review's windows (/ searches, q closes)" }, {}
+	for _, section in ipairs(HELP) do
+		vim.list_extend(lines, { "", section[1] })
+		for _, name in ipairs(section[2]) do
+			seen[name] = true
+			local lhs = M.config.keys[name]
+			if lhs and ACTIONS[name] then
+				table.insert(lines, ("  %-9s %s"):format(lhs, ACTIONS[name].desc))
+			end
 		end
 	end
-	for _, name in ipairs(HELP_ORDER) do
-		local lhs = M.config.keys[name]
-		if lhs and ACTIONS[name] then
-			table.insert(lines, ("  %-8s %s"):format(lhs, ACTIONS[name].desc))
+	for name, lhs in pairs(M.config.keys) do -- keys added in setup()
+		if lhs and not seen[name] and ACTIONS[name] then
+			table.insert(lines, ("  %-9s %s"):format(lhs, ACTIONS[name].desc))
 		end
 	end
 	vim.list_extend(lines, {
 		"",
-		"  <C-w>h/l move between panes",
-		"  gd K gr  LSP as usual (the diff windows are read-only)",
-		"  panel    <CR> opens the file, commit or thread under the cursor",
+		"Everywhere",
+		"  <C-w>h/l  Move between panes",
+		"  gd K gr   LSP as usual (the diff windows are read-only)",
+		"  panel     <CR> opens the file, commit or thread under the cursor",
+		"",
+		"Commands",
+		"  :Review [rev]     Review against HEAD (HEAD~1 when clean) or the merge base with rev",
+		"  :ReviewMR [iid]   Check out and review a GitLab MR; also :Review !iid",
+		"  :ReviewThreads    Every thread in one list",
+		"  :ReviewClose      Close the review; always works, even when the review is broken",
+		"  :ReviewHelp       This help",
 	})
 	local buf = vim.api.nvim_create_buf(false, true)
 	vim.bo[buf].bufhidden = "wipe"
@@ -1592,8 +1872,9 @@ function M.help()
 		row = 2,
 		col = math.floor((vim.o.columns - width) / 2),
 		width = width,
-		height = #lines,
+		height = math.min(#lines, vim.o.lines - 6),
 		border = "rounded",
+		title = " review help ",
 	})
 	vim.wo[win].winhighlight = FLOAT_WINHL
 	for _, k in ipairs({ "q", "?", "<Esc>" }) do
@@ -1785,7 +2066,10 @@ ACTIONS = {
 	note = { fn = M.note, desc = "Comment on the review" },
 	delete = { fn = M.delete, desc = "Delete your comment here" },
 	reply = { fn = M.reply, desc = "Reply to the thread here" },
-	resolve = { fn = M.resolve, desc = "Resolve / reopen the GitLab thread here" },
+	edit = { fn = M.edit, desc = "Edit your comment here (also on GitLab)" },
+	resolve = { fn = M.resolve, desc = "Resolve / reopen the thread here (on GitLab if it is there)" },
+	react = { fn = M.react, desc = "React with an emoji to the GitLab thread here" },
+	upvote = { fn = M.upvote, desc = "👍 the merge request (again: take it back)" },
 	fold = { fn = M.fold, desc = "Fold / unfold the thread here" },
 	next_comment = { fn = function() M.jump(1) end, desc = "Next comment" },
 	prev_comment = { fn = function() M.jump(-1) end, desc = "Previous comment" },
@@ -1803,7 +2087,7 @@ ACTIONS = {
 	send = { fn = M.send, desc = "Send unsent comments to Claude" },
 	publish = { fn = M.publish, desc = "Publish comments to the GitLab MR" },
 	close = { fn = function() M.close() end, desc = "Close the review" },
-	help = { fn = M.help, desc = "These keys" },
+	help = { fn = M.help, desc = "This help" },
 }
 
 function M.setup(opts)
@@ -1837,7 +2121,8 @@ function M.setup(opts)
 	cmd("ReviewThreads", M.thread_list, { desc = "List every thread in the review" })
 	cmd("ReviewClose", function()
 		M.close()
-	end, { desc = "Close the review" })
+	end, { desc = "Close the review (always works, even when it is broken)" })
+	cmd("ReviewHelp", M.help, { desc = "Review keys and commands" })
 
 	for name, lhs in pairs(M.config.leader) do
 		local a = lhs and ACTIONS[name]
@@ -1850,16 +2135,16 @@ function M.setup(opts)
 	end
 
 	vim.api.nvim_create_autocmd("ColorScheme", { group = group, callback = set_highlights })
-	vim.api.nvim_create_autocmd({ "WinEnter", "BufEnter" }, { group = group, callback = sync })
+	vim.api.nvim_create_autocmd({ "WinEnter", "BufEnter" }, { group = group, callback = M.guard(sync) })
 	vim.api.nvim_create_autocmd({ "WinLeave", "BufLeave" }, {
 		group = group,
-		callback = function(ev)
+		callback = M.guard(function(ev)
 			if S then
 				deactivate(ev.event == "BufLeave" and ev.buf or vim.api.nvim_get_current_buf())
 			end
-		end,
+		end),
 	})
-	vim.api.nvim_create_autocmd("VimResized", { group = group, callback = layout })
+	vim.api.nvim_create_autocmd("VimResized", { group = group, callback = M.guard(layout) })
 	vim.api.nvim_create_autocmd("TabClosed", {
 		group = group,
 		callback = function()
@@ -1871,11 +2156,11 @@ function M.setup(opts)
 	})
 	vim.api.nvim_create_autocmd("BufWinEnter", {
 		group = group,
-		callback = function()
+		callback = M.guard(function()
 			if S then
 				render()
 			end
-		end,
+		end),
 	})
 end
 

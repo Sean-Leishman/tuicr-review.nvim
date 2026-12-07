@@ -154,26 +154,51 @@ function M.set_commit(path, id, sha)
 	)
 end
 
--- Which thread a reply belongs to ({ [reply id] = id of the thread's first comment }), kept
--- beside the session: tuicr's comments have no parent.
-local function parents_path(path)
+-- What tuicr's comments cannot hold, kept beside the session: which thread a reply belongs
+-- to ({ [reply id] = id of the thread's first comment }) and which local threads you resolved.
+local function threads_path(path)
 	return (path:gsub("%.json$", "")) .. ".threads.json"
 end
 
-function M.parents(path)
-	local f = io.open(parents_path(path))
-	if not f then
-		return {}
+function M.thread_state(path)
+	local state = { parents = {}, resolved = {} }
+	local f = io.open(threads_path(path))
+	if f then
+		local ok, v = pcall(vim.json.decode, f:read("*a"))
+		f:close()
+		if ok and type(v) == "table" then
+			if v.parents == nil and v.resolved == nil then -- the first format: parents only
+				v = { parents = v }
+			end
+			state.parents, state.resolved = v.parents or {}, v.resolved or {}
+		end
 	end
-	local ok, v = pcall(vim.json.decode, f:read("*a"))
-	f:close()
-	return ok and type(v) == "table" and v or {}
+	return state
+end
+
+local function save_thread_state(path, state)
+	local out = {
+		parents = next(state.parents) and state.parents or vim.empty_dict(),
+		resolved = next(state.resolved) and state.resolved or vim.empty_dict(),
+	}
+	write_atomic(threads_path(path), vim.json.encode(out))
 end
 
 function M.set_parent(path, id, parent)
-	local all = M.parents(path)
-	all[id] = parent
-	write_atomic(parents_path(path), vim.json.encode(all))
+	local state = M.thread_state(path)
+	state.parents[id] = parent
+	save_thread_state(path, state)
+end
+
+function M.set_resolved(path, thread, resolved)
+	local state = M.thread_state(path)
+	state.resolved[thread] = resolved or nil
+	save_thread_state(path, state)
+end
+
+-- tuicr's CLI has no edit.
+function M.set_content(path, id, text)
+	return jq(path, "(.. | objects | select(.id? == $id and has(\"content\")) | .content) = $text", { id = id, text = text })
 end
 
 local function call(args, cb)

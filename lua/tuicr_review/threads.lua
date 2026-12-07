@@ -45,19 +45,55 @@ function M.wrap(text, width)
 	return out
 end
 
+-- GitLab's names for the reactions offered, and how they show.
+M.EMOJI = {
+	{ "thumbsup", "👍" },
+	{ "thumbsdown", "👎" },
+	{ "heart", "❤" },
+	{ "tada", "🎉" },
+	{ "eyes", "👀" },
+	{ "rocket", "🚀" },
+	{ "laughing", "😆" },
+	{ "confused", "😕" },
+}
+
+-- "👍 2  🎉 1" for a list of { name, user }.
+function M.reaction_text(list)
+	local glyph, counts, order = {}, {}, {}
+	for _, e in ipairs(M.EMOJI) do
+		glyph[e[1]] = e[2]
+	end
+	for _, a in ipairs(list or {}) do
+		if not counts[a.name] then
+			table.insert(order, a.name)
+		end
+		counts[a.name] = (counts[a.name] or 0) + 1
+	end
+	local parts = {}
+	for _, name in ipairs(order) do
+		table.insert(parts, ("%s %d"):format(glyph[name] or (":" .. name .. ":"), counts[name]))
+	end
+	return table.concat(parts, "  ")
+end
+
 local function anchor_key(c)
 	return table.concat({ c.commit or "", c.path or "", c.start_line and (c.side or "new") or "", c.start_line or "", c.end_line or "" }, "|")
 end
 
--- ctx: { comments (oldest first), parents = {reply id = thread's first id}, remote,
---        delivered = {id}, posted = {id = {published}}, linked, mr }
+-- ctx: { comments (oldest first), parents = {reply id = thread's first id},
+--        resolved = {first id = true} (local threads), remote, delivered = {id},
+--        posted = {id = {published}}, linked, mr }
 -- A comment starts its own thread unless it is a recorded reply (`a`), or an agent's: agents
 -- answer with `tuicr review add` at the same spot, so theirs joins the latest thread there.
 function M.build(ctx)
-	local list, by_id, at = {}, {}, {}
+	local list, by_id, at, by_draft = {}, {}, {}, {}
 	for _, c in ipairs(ctx.comments) do
 		local key = anchor_key(c)
+		local posted = ctx.posted[c.id]
 		local t = by_id[(ctx.parents or {})[c.id]]
+		if not t and posted then -- posted to GitLab as one note with an earlier comment
+			t = by_draft[posted.draft_id]
+		end
 		if not t and is_agent(c.author) and at[key] then
 			t = at[key][#at[key]]
 		end
@@ -71,11 +107,15 @@ function M.build(ctx)
 				commit = c.commit,
 				notes = {},
 			}
+			t.resolved = (ctx.resolved or {})[c.id] == true
 			at[key] = at[key] or {}
 			table.insert(at[key], t)
 			table.insert(list, t)
 		end
 		by_id[c.id] = t
+		if posted then
+			by_draft[posted.draft_id] = by_draft[posted.draft_id] or t
+		end
 		local note = { id = c.id, body = c.content, time = c.created_at, tags = {} }
 		if is_agent(c.author) then
 			note.kind, note.author = "agent", (c.author or ""):gsub("^agent:%s*", "")
@@ -83,7 +123,6 @@ function M.build(ctx)
 		else
 			note.kind, note.mine = "user", true
 			note.author = (c.author == nil or c.author == "user") and "you" or c.author
-			local posted = ctx.posted[c.id]
 			if ctx.delivered[c.id] then
 				table.insert(note.tags, "sent")
 			end
@@ -103,6 +142,8 @@ function M.build(ctx)
 			local d = n.id and (ctx.linked or {})[n.id]
 			if d then
 				t.id, t.resolvable, t.resolved = d.id, d.resolvable, d.resolved
+				t.note_id, t.gl_body = d.note_id, d.body
+				n.note_id, n.reactions = d.note_id, d.reactions
 				vim.list_extend(t.notes, d.replies)
 				table.sort(t.notes, function(a, b)
 					return (a.time or "") < (b.time or "")
@@ -152,6 +193,10 @@ function M.lines(t, width, folded)
 			table.insert(meta, ago)
 		end
 		vim.list_extend(meta, n.tags or {})
+		local reactions = M.reaction_text(n.reactions)
+		if reactions ~= "" then
+			table.insert(meta, reactions)
+		end
 		if i == 1 then
 			vim.list_extend(meta, badges)
 		end
