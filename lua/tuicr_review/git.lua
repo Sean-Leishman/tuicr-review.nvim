@@ -178,6 +178,18 @@ function M.remove_worktree(root, dir)
 	M.git(root, { "worktree", "remove", "--force", dir })
 end
 
+-- Make sure a commit is here, fetching it by sha when it is not (an older MR version).
+function M.ensure_commit(root, sha, remote)
+	local function has()
+		return vim.system({ "git", "-C", root, "cat-file", "-e", sha .. "^{commit}" }):wait().code == 0
+	end
+	if has() then
+		return true
+	end
+	M.git(root, { "fetch", remote or "origin", sha })
+	return has() or nil, "commit " .. sha:sub(1, 8) .. " is not here and could not be fetched"
+end
+
 -- Lines of a file at the base commit; {} when it did not exist there.
 function M.show(root, base, path)
 	if not path then

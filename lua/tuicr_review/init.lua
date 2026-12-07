@@ -45,6 +45,8 @@ M.config = {
 		focus_next = "<Tab>",
 		focus_prev = "<S-Tab>",
 		thread = "<CR>", -- the thread at the cursor, comment by comment
+		versions = ";v", -- changes since an earlier version (after a rebase, the next round)
+		made = ";m", -- the code as the thread at the cursor was made on
 		threads = ";t",
 		open_links = ";o", -- images and links in the thread, in the browser
 		send = ";S",
@@ -192,6 +194,9 @@ local function in_view(t)
 	if not t.start_line then
 		return true
 	end
+	if S.view.at then -- the code as a comment was made: the threads made on it
+		return t.made ~= nil and t.made.head == S.view.at
+	end
 	if t.remote then
 		return S.view.commit == nil
 	end
@@ -202,7 +207,7 @@ local function folded(t)
 	if S.folded[t.key] ~= nil then
 		return S.folded[t.key]
 	end
-	return t.resolved == true
+	return t.resolved == true or t.outdated == true -- as GitLab collapses outdated threads
 end
 
 -- Hunks of the file on screen, as vim.diff indices { start_old, count_old, start_new, count_new }.
@@ -352,6 +357,11 @@ local function render_panel()
 		add("Review " .. (S.spec ~= "" and S.spec or "working tree"), "ReviewHeader")
 		add("base " .. S.base:sub(1, 8), "ReviewMeta")
 	end
+	if S.view.since or S.view.at then
+		add("")
+		add(S.view.since and ("● since %s %s"):format(S.view.since.label, S.view.since.sha:sub(1, 8)) or ("● as commented on " .. S.view.at:sub(1, 8)), "ReviewCurrent")
+		add("  ( / ) back to the commits", "ReviewMeta")
+	end
 	if #S.commits > 1 then
 		add("")
 		add(("Commits %d  ( )"):format(#S.commits), "ReviewHeader")
@@ -443,6 +453,11 @@ local function set_winbars()
 	else
 		label = S.mr and ("MR !%d"):format(S.mr.iid) or ("all %s"):format(#S.commits == 1 and "1 commit" or (#S.commits .. " commits"))
 	end
+	if S.view.since then
+		label = ("since %s %s"):format(S.view.since.label, S.view.since.sha:sub(1, 8))
+	elseif S.view.at then
+		label = "as commented on " .. S.view.at:sub(1, 8)
+	end
 	local info = ("[%d/%d]%s%s · %s"):format(
 		S.cur,
 		#S.view.files,
@@ -472,6 +487,62 @@ end
 -- loaded (so they follow you through LSP jumps), old-side ones in the base buffer on screen.
 local draw_view -- the thread popup, redrawn with everything else (defined with it below)
 
+-- Comments follow the code they were made on, as GitLab's do: when the lines at a comment
+-- no longer hold what it was made on, it moves to the nearest place that does; when they
+-- are nowhere, the thread is outdated (and folded, with where it was made).
+local function follow_code(list)
+	if S.view.at then
+		return -- the code as it was: comments sit where they were made
+	end
+	local text = {}
+	local cur = cur_file()
+	local function lines_of(t)
+		local key = (t.side == "old" and "old:" or "new:") .. t.path
+		if text[key] == nil then
+			text[key] = false
+			if t.side == "old" then
+				if cur and cur.path == t.path and valid_buf(S.old_buf) then
+					text[key] = vim.api.nvim_buf_get_lines(S.old_buf, 0, -1, false)
+				end
+			else
+				local buf = vim.fn.bufnr(S.view.root .. "/" .. t.path)
+				if buf ~= -1 and vim.api.nvim_buf_is_loaded(buf) then
+					text[key] = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+				end
+			end
+		end
+		return text[key]
+	end
+	for _, t in ipairs(list) do
+		local a = t.anchor
+		local lines = a and a.lines and #a.lines > 0 and t.start_line and in_view(t) and lines_of(t)
+		if lines then
+			local n = #a.lines
+			local function holds(row)
+				for k = 1, n do
+					if lines[row + k - 1] ~= a.lines[k] then
+						return false
+					end
+				end
+				return true
+			end
+			if not holds(t.start_line) then
+				local best
+				for row = 1, #lines - n + 1 do
+					if lines[row] == a.lines[1] and holds(row) and (not best or math.abs(row - t.start_line) < math.abs(best - t.start_line)) then
+						best = row
+					end
+				end
+				if best then
+					t.start_line, t.end_line = best, best + n - 1
+				else
+					t.outdated = true
+				end
+			end
+		end
+	end
+end
+
 local function render()
 	if not S then
 		return
@@ -484,9 +555,18 @@ local function render()
 		me = S.me,
 		parents = S.thread_state.parents,
 		resolved = S.thread_state.resolved,
+		anchors = S.thread_state.anchors,
 		linked = S.linked,
 		mr = S.mr,
 	})
+	for _, t in ipairs(S.threads) do
+		if t.anchor and t.start_line then
+			t.made = { head = t.anchor.head, base = t.anchor.base, start_line = t.start_line, end_line = t.end_line }
+		elseif S.view.at and t.made and t.made.start_line then
+			t.start_line, t.end_line = t.made.start_line, t.made.end_line -- GitLab's original position
+		end
+	end
+	follow_code(S.threads)
 	local cur = cur_file()
 	-- Narrow windows still get readable lines; the rest runs off the edge like long code does.
 	local width = math.max(40, math.min(100, (valid_win(S.new_win) and vim.api.nvim_win_get_width(S.new_win) or 80) - 8))
@@ -643,10 +723,17 @@ apply_remote = function(got)
 					replies = vim.list_slice(replies, 2),
 				}
 			else
+				local op = first.original_position
 				local t = {
 					key = "gl:" .. d.id,
 					id = d.id,
 					note_id = first.id,
+					made = op and op.head_sha and {
+						head = op.head_sha,
+						base = op.base_sha,
+						start_line = op.new_line or op.old_line,
+						end_line = op.new_line or op.old_line,
+					} or nil,
 					remote = true,
 					resolvable = first.resolvable,
 					resolved = first.resolved,
@@ -701,13 +788,101 @@ local function refresh(with_remote)
 	end)
 end
 
--- Agents write replies with `tuicr review add` while you read: poll the file's mtime.
+-- The code changed under the review (Claude or you edited, committed, rebased): reload the
+-- buffers, move a named base along with a rebase, and redo the file list and diff in place.
+local function on_tree_change(head)
+	for _, b in ipairs(vim.api.nvim_list_bufs()) do
+		local name = vim.api.nvim_buf_get_name(b)
+		if vim.api.nvim_buf_is_loaded(b) and not vim.bo[b].modified and name:sub(1, #S.root + 1) == S.root .. "/" then
+			vim.api.nvim_buf_call(b, function()
+				vim.cmd("setlocal autoread | silent! checktime " .. b .. " | setlocal autoread<")
+			end)
+		end
+	end
+	if head ~= S.head then
+		S.head = head
+		if S.spec ~= "" and not S.spec:match("^HEAD") and not S.mr then
+			S.base = git.resolve_base(S.root, S.spec) or S.base
+		end
+		S.commits = git.commits(S.root, S.base, head) or {}
+		session.add_version(S.session, head, S.base)
+	end
+	if S.view.commit or S.view.at then
+		return render() -- a commit, or the code as it was: fixed in time
+	end
+	local files = git.changed_files(S.root, S.base)
+	if not files or #files == 0 then
+		return render()
+	end
+	S.files = files
+	session.ensure(S.session, S.root, S.base, files)
+	local path = cur_file() and cur_file().path
+	if S.view.since then
+		S.view.files = M.since_files(S.view.since) or S.view.files
+	else
+		S.view = { root = S.root, base = S.base, files = files }
+	end
+	local i = 1
+	for k, f in ipairs(S.view.files) do
+		if f.path == path then
+			i = k
+		end
+	end
+	M.open_file(i, i == S.cur)
+end
+
+-- Poll the working tree in the background: what git reports changed, HEAD, and when the
+-- review's files were last written (an already-changed file changing again).
+local TREE_CMD = { "status", "--porcelain=v2", "--branch", "-z" }
+
+local function tree_signature(status)
+	local sig = { status }
+	for _, f in ipairs(S.files) do
+		local st = vim.uv.fs_stat(S.root .. "/" .. f.path)
+		table.insert(sig, st and (st.mtime.sec .. "." .. st.mtime.nsec) or "-")
+	end
+	return table.concat(sig, "\0")
+end
+
+local function poll_tree()
+	if S.polling then
+		return
+	end
+	S.polling = true
+	local review = S
+	vim.system(vim.list_extend({ "git", "-C", S.root }, TREE_CMD), { text = true }, function(r)
+		vim.schedule(M.guard(function()
+			review.polling = false
+			if S ~= review or r.code ~= 0 then
+				return
+			end
+			local sig = tree_signature(r.stdout)
+			if sig ~= S.tree then
+				S.tree = sig
+				on_tree_change(r.stdout:match("# branch%.oid (%x+)") or S.head)
+			end
+		end))
+	end)
+end
+
+-- Agents write replies with `tuicr review add` while you read: poll the session's mtime, and
+-- the working tree every other second.
 local function watch()
 	S.timer = vim.uv.new_timer()
+	local tick, review = 0, S
 	S.timer:start(1000, 1000, function()
 		vim.schedule(M.guard(function()
-			if not S then
+			-- Its tab gone without a close (the plugin reloaded, say): stop, nothing to update.
+			if S ~= review or not (review.tab and vim.api.nvim_tabpage_is_valid(review.tab)) then
+				if not review.timer:is_closing() then
+					review.timer:stop()
+					review.timer:close()
+				end
 				return
+			end
+			tick = tick + 1
+			if tick % 2 == 0 then
+				poll_tree()
 			end
 			local st = vim.uv.fs_stat(S.session)
 			local m = st and (st.mtime.sec .. "." .. st.mtime.nsec) or "gone"
@@ -851,11 +1026,13 @@ local function scratch(name, lines, ft)
 	return buf
 end
 
-function M.open_file(i)
+-- keep: stay where you are in the file (a refresh), instead of going to its first hunk.
+function M.open_file(i, keep)
 	local f = S and S.view.files[i]
 	if not f then
 		return
 	end
+	local view = keep and valid_win(S.new_win) and vim.api.nvim_win_call(S.new_win, vim.fn.winsaveview)
 	S.cur = i
 	local ft = vim.filetype.match({ filename = f.path }) or ""
 	for _, win in ipairs({ S.old_win, S.new_win }) do
@@ -884,9 +1061,15 @@ function M.open_file(i)
 			vim.cmd("diffthis")
 		end)
 	end
-	vim.api.nvim_set_current_win(S.new_win)
+	if not keep then
+		vim.api.nvim_set_current_win(S.new_win)
+	end
 	vim.api.nvim_win_call(S.new_win, function()
-		vim.cmd("silent! normal! gg]c")
+		if view then
+			vim.fn.winrestview(view)
+		else
+			vim.cmd("silent! normal! gg]c")
+		end
 	end)
 	render()
 end
@@ -921,9 +1104,124 @@ function M.select_commit(i)
 	M.open_file(1)
 end
 
+-- Files changed since a version, limited to this review's: changed in it now, or in what
+-- that version changed (so a rebase brings in only main's changes to those files).
+function M.since_files(v)
+	local files = git.changed_files(S.root, v.sha)
+	if not files then
+		return nil
+	end
+	local keep = {}
+	for _, f in ipairs(S.files) do
+		keep[f.path] = true
+	end
+	if v.base then
+		for name in (git.git(S.root, { "diff", "--name-only", v.base, v.sha }) or ""):gmatch("[^\n]+") do
+			keep[name] = true
+		end
+	end
+	return vim.tbl_filter(function(f)
+		return keep[f.path] or keep[f.old_path or ""]
+	end, files)
+end
+
+-- What changed since an earlier version: after Claude's next round, or a rebase. MR versions
+-- come from GitLab; a local review's are the HEADs it has seen.
+function M.versions()
+	if not S then
+		return notify("No review open (:Review)", vim.log.levels.WARN)
+	end
+	-- An MR's pushed versions from GitLab, and every HEAD seen here (commits not pushed yet).
+	local list, seen = {}, { [S.head] = true }
+	local function add_version(v)
+		if not seen[v.sha] then
+			seen[v.sha] = true
+			table.insert(list, v)
+		end
+	end
+	if S.mr then
+		local vs, err = gitlab.api(S.root, "GET", ("projects/%d/merge_requests/%d/versions"):format(S.mr.project_id, S.mr.iid))
+		if not vs then
+			notify("GitLab: " .. err, vim.log.levels.WARN)
+		end
+		for i, v in ipairs(vs or {}) do -- newest first
+			add_version({ sha = v.head_commit_sha, base = v.base_commit_sha, at = v.created_at, label = "MR v" .. (#vs - i + 1) })
+		end
+	end
+	local vs = S.thread_state.versions
+	for i = #vs, 1, -1 do
+		add_version({ sha = vs[i].sha, base = vs[i].base, at = vs[i].at, label = "v" .. i })
+	end
+	table.sort(list, function(a, b)
+		return (a.at or "") > (b.at or "")
+	end)
+	if #list == 0 then
+		return notify("No earlier version yet: one appears when the code is committed, rebased or pushed again")
+	end
+	picker.select(list, {
+		prompt = "Show changes since",
+		format_item = function(v)
+			return ("%s  %s  %s"):format(v.label, v.sha:sub(1, 8), threads.ago(v.at) or "")
+		end,
+	}, function(v)
+		if v then
+			M.since(v)
+		end
+	end)
+end
+
+function M.since(v)
+	local ok, err = git.ensure_commit(S.root, v.sha, gitlab.remote)
+	if not ok then
+		return notify(err, vim.log.levels.ERROR)
+	end
+	local files = M.since_files(v)
+	if not files or #files == 0 then
+		return notify(("Nothing in this review changed since %s"):format(v.label))
+	end
+	S.view = { root = S.root, base = v.sha, files = files, since = v }
+	M.open_file(1)
+end
+
+-- The code as it was when the thread at the cursor was made, the thread on its own line.
+local function show_made(t)
+	local m = t.made
+	if not (m and m.head) then
+		return notify("Not known what this was made on (made before the plugin kept that)")
+	end
+	local ok, err = git.ensure_commit(S.root, m.head, gitlab.remote)
+	if not ok then
+		return notify(err, vim.log.levels.ERROR)
+	end
+	local wt, werr, ours = git.worktree(S.root, m.head)
+	if not wt then
+		return notify(werr, vim.log.levels.ERROR)
+	end
+	if ours then
+		S.worktree = wt
+	end
+	local base = m.base or (m.head .. "^")
+	local files = git.changed_files(S.root, base, m.head)
+	if not files or #files == 0 then
+		return notify("That commit changes nothing against its base")
+	end
+	S.view = { root = wt, base = base, at = m.head, files = files }
+	for i, f in ipairs(files) do
+		if f.path == t.path then
+			M.open_file(i)
+			vim.api.nvim_set_current_win(t.side == "old" and S.old_win or S.new_win)
+			return pcall(vim.api.nvim_win_set_cursor, 0, { m.start_line or 1, 0 })
+		end
+	end
+	M.open_file(1)
+end
+
 function M.step_commit(d)
 	if not S or #S.commits == 0 then
 		return
+	end
+	if S.view.since or S.view.at then
+		return M.select_commit(0) -- back from an earlier version, or the code as it was
 	end
 	M.select_commit((commit_index() + d) % (#S.commits + 1))
 end
@@ -1039,7 +1337,8 @@ start = function(root, base, used, mr)
 	if #files == 0 then
 		return fail("No changes to review")
 	end
-	local path = session.path(root, base)
+	local named = mr and ("!" .. mr.iid) or ((used ~= "" and not used:match("^HEAD")) and used or nil)
+	local path = session.path(root, base, named)
 	local ok, serr = session.ensure(path, root, base, files)
 	if not ok then
 		return fail(serr)
@@ -1077,6 +1376,9 @@ start = function(root, base, used, mr)
 		cur = 1,
 	}
 	S.view = { root = root, base = base, files = files }
+	S.head = git.head(root)
+	S.tree = tree_signature(git.git(root, TREE_CMD) or "") -- what later changes are measured from
+	session.add_version(path, S.head, base)
 	if popup_mode() then
 		popup_report(path)
 	end
@@ -1122,7 +1424,7 @@ start = function(root, base, used, mr)
 end
 
 local function teardown(review)
-	if review.timer then
+	if review.timer and not review.timer:is_closing() then
 		review.timer:stop()
 		review.timer:close()
 	end
@@ -1372,6 +1674,9 @@ local function add(target, text)
 		if target.parent and okj and c.id then
 			session.set_parent(path, c.id, target.parent)
 		end
+		if target.anchor and okj and c.id then
+			session.set_anchor(path, c.id, target.anchor)
+		end
 		if target.commit and okj and c.id then
 			local _, cerr = session.set_commit(path, c.id, target.commit)
 			if cerr then
@@ -1388,6 +1693,12 @@ function M.comment(line1, line2)
 		return
 	end
 	t.line, t.end_line = math.min(line1, line2), math.max(line1, line2)
+	-- What it is about, so it can follow the code (and be shown as it was) later.
+	t.anchor = {
+		lines = vim.api.nvim_buf_get_lines(0, t.line - 1, t.end_line, false),
+		head = S.view.at or (S.view.commit and S.view.commit.sha) or S.head,
+		base = S.view.base,
+	}
 	local where = t.line == t.end_line and tostring(t.line) or (t.line .. "-" .. t.end_line)
 	input(("%s:%s%s"):format(t.file, where, t.side == "old" and " [old]" or ""), function(text)
 		add(t, text)
@@ -1649,6 +1960,12 @@ local function react_to(note_id)
 	end)
 end
 
+function M.made()
+	if need_review() then
+		pick_thread(threads_here(), "Show as it was made", show_made)
+	end
+end
+
 function M.react()
 	if need_review() then
 		pick_thread(threads_here(), "React to", function(t)
@@ -1843,6 +2160,11 @@ function M.open_thread(t)
 		if n then
 			open_links({ n })
 		end
+	end)
+	map(k.made, function()
+		local th = view_thread()
+		close_view()
+		show_made(th)
 	end)
 	vim.api.nvim_create_autocmd("WinLeave", {
 		buffer = buf,
@@ -2087,7 +2409,7 @@ end
 
 -- Sections like tuicr's `?`.
 local HELP = {
-	{ "Navigation", { "next_hunk", "prev_hunk", "next_file", "prev_file", "next_comment", "prev_comment", "next_commit", "prev_commit", "focus_next", "focus_prev" } },
+	{ "Navigation", { "next_hunk", "prev_hunk", "next_file", "prev_file", "next_comment", "prev_comment", "next_commit", "prev_commit", "versions", "made", "focus_next", "focus_prev" } },
 	{ "Comments", { "comment", "file_comment", "note", "thread", "reply", "edit", "delete", "fold", "threads", "open_links" } },
 	{ "Review", { "reviewed", "refresh", "send", "close", "help" } },
 	{ "GitLab", { "publish", "resolve", "react", "upvote" } },
@@ -2349,6 +2671,8 @@ ACTIONS = {
 	refresh = { fn = function() refresh(true) end, desc = "Reload comments and GitLab threads" },
 	focus_next = { fn = function() M.focus(1) end, desc = "Next pane (panel, old, new)" },
 	focus_prev = { fn = function() M.focus(-1) end, desc = "Previous pane" },
+	versions = { fn = M.versions, desc = "Changes since an earlier version (MR versions, or HEADs seen)" },
+	made = { fn = M.made, desc = "The code as it was when the thread here was made" },
 	thread = { fn = M.thread_view, desc = "Open the thread here: move through its comments and act on each" },
 	threads = { fn = M.thread_list, desc = "All threads (general ones too)" },
 	open_links = { fn = M.open_links, desc = "Open the thread's images and links in the browser" },

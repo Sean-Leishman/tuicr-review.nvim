@@ -18,10 +18,31 @@ end
 
 -- One session per repo and base commit: after the agent commits its fixes, a clean
 -- `:Review` diffs against HEAD~1 again, which is the same base, so the thread continues.
-function M.path(root, base)
+-- A review opened by name (`:Review main`, an MR) keeps its session when the base moves (a
+-- rebase onto main moves the merge base): key names it, and an index remembers the session.
+function M.path(root, base, key)
 	local dir = vim.fn.stdpath("data") .. "/review/sessions"
 	vim.fn.mkdir(dir, "p")
-	return dir .. "/" .. vim.fn.sha256(root .. "\0" .. base):sub(1, 16) .. ".json"
+	if not key then
+		return dir .. "/" .. vim.fn.sha256(root .. "\0" .. base):sub(1, 16) .. ".json"
+	end
+	local index_path = dir .. "/index.json"
+	local f = io.open(index_path)
+	local index = {}
+	if f then
+		local ok, v = pcall(vim.json.decode, f:read("*a"))
+		f:close()
+		index = ok and type(v) == "table" and v or {}
+	end
+	local name = root .. "\0" .. key
+	if index[name] and vim.uv.fs_stat(index[name]) then
+		return index[name]
+	end
+	index[name] = dir .. "/" .. vim.fn.sha256(root .. "\0" .. base):sub(1, 16) .. ".json"
+	local out = assert(io.open(index_path, "w"))
+	out:write(vim.json.encode(index))
+	out:close()
+	return index[name]
 end
 
 -- Session paths work from tuicr 0.28; 0.30 is the release this is tested against.
@@ -154,14 +175,17 @@ function M.set_commit(path, id, sha)
 	)
 end
 
--- What tuicr's comments cannot hold, kept beside the session: which thread a reply belongs
--- to ({ [reply id] = id of the thread's first comment }) and which local threads you resolved.
+-- What tuicr's comments cannot hold, kept beside the session:
+--   parents   { [reply id] = id of the thread's first comment }
+--   resolved  { [first id] = true }, local threads you resolved
+--   anchors   { [id] = { lines, head, base } }: the code a comment was made on, and where
+--   versions  { { sha, base, at } }: each HEAD the review has seen, oldest first
 local function threads_path(path)
 	return (path:gsub("%.json$", "")) .. ".threads.json"
 end
 
 function M.thread_state(path)
-	local state = { parents = {}, resolved = {} }
+	local state = { parents = {}, resolved = {}, anchors = {}, versions = {} }
 	local f = io.open(threads_path(path))
 	if f then
 		local ok, v = pcall(vim.json.decode, f:read("*a"))
@@ -171,6 +195,7 @@ function M.thread_state(path)
 				v = { parents = v }
 			end
 			state.parents, state.resolved = v.parents or {}, v.resolved or {}
+			state.anchors, state.versions = v.anchors or {}, v.versions or {}
 		end
 	end
 	return state
@@ -180,6 +205,8 @@ local function save_thread_state(path, state)
 	local out = {
 		parents = next(state.parents) and state.parents or vim.empty_dict(),
 		resolved = next(state.resolved) and state.resolved or vim.empty_dict(),
+		anchors = next(state.anchors) and state.anchors or vim.empty_dict(),
+		versions = state.versions,
 	}
 	write_atomic(threads_path(path), vim.json.encode(out))
 end
@@ -193,6 +220,23 @@ end
 function M.set_resolved(path, thread, resolved)
 	local state = M.thread_state(path)
 	state.resolved[thread] = resolved or nil
+	save_thread_state(path, state)
+end
+
+function M.set_anchor(path, id, anchor)
+	local state = M.thread_state(path)
+	state.anchors[id] = anchor
+	save_thread_state(path, state)
+end
+
+-- Record HEAD as a version when it is new.
+function M.add_version(path, sha, base)
+	local state = M.thread_state(path)
+	local last = state.versions[#state.versions]
+	if last and last.sha == sha then
+		return
+	end
+	table.insert(state.versions, { sha = sha, base = base, at = os.date("!%Y-%m-%dT%H:%M:%SZ") })
 	save_thread_state(path, state)
 end
 

@@ -101,6 +101,7 @@ function M.build(ctx)
 				notes = {},
 			}
 			t.resolved = (ctx.resolved or {})[c.id] == true
+			t.anchor = (ctx.anchors or {})[c.id] -- the code it was made on
 			at[key] = at[key] or {}
 			table.insert(at[key], t)
 			at_spot[spot_key(c)] = at_spot[spot_key(c)] or {}
@@ -208,6 +209,9 @@ function M.lines(t, width, folded, opts)
 	end
 	if t.outdated then
 		table.insert(states, "outdated")
+		if t.made and t.made.head then
+			table.insert(states, "made on " .. t.made.head:sub(1, 8))
+		end
 	end
 	local corner = t.start_line and "├" or "╭"
 	local function fill(used)

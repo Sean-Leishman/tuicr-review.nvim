@@ -56,6 +56,8 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `]` / `[` | Next / previous hunk, on into the next / previous file | `]` / `[` |
 | `}` / `{` | Next / previous file | `}` / `{` |
 | `)` / `(` | Next / previous commit; past the last comes the whole range | `)` / `(` |
+| `;v` | Changes since an earlier version: an MR's pushed versions and every HEAD the review has seen (after Claude's next round, or a rebase) | |
+| `;m` | The code as it was when the thread at the cursor was made, the thread on its own line (also in the thread view) | |
 | `r` | Toggle the file reviewed (stored in the tuicr session) | `r` |
 | `;o` | Open the thread's images and links in the browser | |
 | `;t` | Every thread in one list, general ones too: `<CR>` go, `a` reply, `x` resolve, `dd` delete | |
@@ -152,6 +154,17 @@ Key names are the ones in `require("tuicr_review").config`.
 - **Speed:** GitLab threads, drafts and reactions load in the background, in parallel, after
   the diff is on screen; the MR head is fetched while its details load; the project is
   addressed by its path, not glab's `:id` (a lookup per call).
+- **Live:** the review follows the code. Every two seconds it checks `git status` and HEAD in
+  the background; when Claude or you change files, commit or rebase, the buffers reload and
+  the file list and diff update where you are. A review opened by name (`:Review main`, an MR)
+  keeps its session when a rebase moves its base.
+- **Comments follow the code,** as GitLab's do: a comment keeps the lines it was made on and
+  the commit, so when code moves it moves with it, and when its lines are changed or gone
+  the thread is marked `outdated made on <commit>` and folded. `;m` shows it on the code it
+  was made on (from a worktree at that commit; jj keeps rewritten commits, so this works
+  after `jj` edits too). GitLab threads use GitLab's own positions.
+- **Versions:** `;v` shows what changed since an earlier version, limited to this review's
+  files (so a rebase brings in only main's changes to them). `(` returns to the commits.
 - **Threads:** every `c` starts a thread, so a line can carry several. `a` replies inside the
   thread at the cursor (a picker when the line has more than one); tuicr's comments have no
   parent, so which thread a reply belongs to is kept beside the session in
@@ -184,7 +197,7 @@ Run it after upgrading tuicr or Neovim.
 
 ## Limitations
 
-- Comments are anchored by line number and do not move when the file changes afterwards.
+- Comments made before comments kept their lines (December 2026) stay on their line number.
 - In the range view the new side is the working tree; a range that does not end at your
   checkout cannot be reviewed that way (its commits can, one at a time).
 - The prompt `tuicr-popup` builds gives line numbers without saying which commit a
