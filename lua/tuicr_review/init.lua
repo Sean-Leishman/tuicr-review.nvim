@@ -2190,6 +2190,9 @@ function M.setup(opts)
 		M.close()
 	end, { desc = "Close the review (always works, even when it is broken)" })
 	cmd("ReviewHelp", M.help, { desc = "Review keys and commands" })
+	cmd("ReviewDiagram", function(o)
+		require("tuicr_review.diagram").show(o.args)
+	end, { nargs = "?", complete = "file", desc = "Draw the ```mermaid block at the cursor, or [file], as text" })
 
 	for name, lhs in pairs(M.config.leader) do
 		local a = lhs and ACTIONS[name]
