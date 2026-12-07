@@ -302,6 +302,14 @@ wait(function()
 	return virt_text(fbuf):find("Why 5?", 1, true) ~= nil
 end, "GitLab thread drawn on its line")
 check(panel_text():find("Looks good overall", 1, true) ~= nil, "general GitLab thread listed in the panel")
+local opened_mr
+vim.ui.open = function(url)
+	opened_mr = url
+end
+vim.api.nvim_set_current_win(w.panel)
+vim.fn.search("open !7 in GitLab")
+vim.api.nvim_feedkeys("\r", "x", false)
+check(opened_mr == "https://gitlab.example/g/p/-/merge_requests/7", "the panel links to the MR")
 vim.api.nvim_set_current_win(w.new)
 vim.api.nvim_win_set_cursor(0, { 6, 0 })
 vim.api.nvim_feedkeys("a", "x", false)
