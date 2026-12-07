@@ -62,6 +62,12 @@ function M.reaction_text(list)
 	return table.concat(parts, "  ")
 end
 
+-- Where a comment sits, without its commit: an agent answering a comment made on one commit
+-- replies with `tuicr review add`, which cannot record the commit.
+local function spot_key(c)
+	return table.concat({ c.path or "", c.start_line and (c.side or "new") or "", c.start_line or "", c.end_line or "" }, "|")
+end
+
 local function anchor_key(c)
 	return table.concat({ c.commit or "", c.path or "", c.start_line and (c.side or "new") or "", c.start_line or "", c.end_line or "" }, "|")
 end
@@ -72,7 +78,7 @@ end
 -- A comment starts its own thread unless it is a recorded reply (`a`), or an agent's: agents
 -- answer with `tuicr review add` at the same spot, so theirs joins the latest thread there.
 function M.build(ctx)
-	local list, by_id, at, by_draft = {}, {}, {}, {}
+	local list, by_id, at, at_spot, by_draft = {}, {}, {}, {}, {}
 	for _, c in ipairs(ctx.comments) do
 		local key = anchor_key(c)
 		local posted = ctx.posted[c.id]
@@ -80,8 +86,9 @@ function M.build(ctx)
 		if not t and posted then -- posted to GitLab as one note with an earlier comment
 			t = by_draft[posted.draft_id]
 		end
-		if not t and is_agent(c.author) and at[key] then
-			t = at[key][#at[key]]
+		if not t and is_agent(c.author) then
+			local here = at[key] or (not c.commit and at_spot[spot_key(c)])
+			t = here and here[#here]
 		end
 		if not t then
 			t = {
@@ -96,6 +103,8 @@ function M.build(ctx)
 			t.resolved = (ctx.resolved or {})[c.id] == true
 			at[key] = at[key] or {}
 			table.insert(at[key], t)
+			at_spot[spot_key(c)] = at_spot[spot_key(c)] or {}
+			table.insert(at_spot[spot_key(c)], t)
 			table.insert(list, t)
 		end
 		by_id[c.id] = t
@@ -113,8 +122,12 @@ function M.build(ctx)
 			else
 				note.author = c.author
 			end
-			if ctx.delivered[c.id] then
+			local sent = ctx.delivered[c.id]
+			local delivered = sent == true or sent == c.content
+			if delivered then
 				table.insert(note.tags, "sent")
+			elseif sent then
+				table.insert(note.tags, "edited, not sent")
 			end
 			if posted then
 				table.insert(note.tags, posted.published and "gitlab" or "gitlab draft")
@@ -122,7 +135,7 @@ function M.build(ctx)
 			elseif ctx.mr then
 				table.insert(note.tags, "draft")
 			end
-			note.done = ctx.delivered[c.id] and (posted and posted.published or not ctx.mr)
+			note.done = delivered and (posted and posted.published or not ctx.mr)
 		end
 		table.insert(t.notes, note)
 	end
