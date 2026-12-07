@@ -159,6 +159,28 @@ wait(function()
 	local text = virt_text(fbuf)
 	return count(text, "┌─") == 2 and text:find("second point on line 5.-reply to the second") ~= nil
 end, "a picks the thread and replies inside it")
+pick = "reply to the second"
+vim.api.nvim_feedkeys("i", "x", false)
+check(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n") == "reply to the second", "i opens your comment for editing")
+type_comment("reply, edited")
+wait(function()
+	local text = virt_text(fbuf)
+	return text:find("reply, edited", 1, true) and not text:find("reply to the second", 1, true)
+end, "the edit replaces the comment")
+pick = "second point"
+vim.api.nvim_feedkeys("x", "x", false)
+wait(function()
+	local text = virt_text(fbuf)
+	return text:find("▸ you: second point", 1, true) and text:find("resolved", 1, true)
+end, "x resolves a local thread, which folds")
+vim.api.nvim_feedkeys("x", "x", false)
+wait(function()
+	return not virt_text(fbuf):find("resolved", 1, true)
+end, "x again reopens it")
+vim.api.nvim_feedkeys("?", "x", false)
+local help = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+check(help:find("Navigation", 1, true) and help:find("GitLab", 1, true) and help:find(":ReviewClose", 1, true), "? shows the help in sections")
+vim.api.nvim_feedkeys("q", "x", false)
 check(height(w.old) == height(w.new), ("both sides the same height (%d / %d)"):format(height(w.old), height(w.new)))
 check(virt_text(vim.api.nvim_win_get_buf(w.old)):find("@@ -5,1 +5,1 @@", 1, true) ~= nil, "hunk headers on the old side")
 
@@ -251,6 +273,15 @@ vim.api.nvim_feedkeys("x", "x", false)
 wait(function()
 	return log():find('PUT projects/1/merge_requests/7/discussions/d1 {"resolved":true}', 1, true) ~= nil
 end, "x resolves it")
+pick = "tada"
+vim.api.nvim_feedkeys(";r", "x", false)
+wait(function()
+	return log():find('POST projects/1/merge_requests/7/notes/101/award_emoji {"name":"tada"}', 1, true) ~= nil
+end, ";r reacts to the thread")
+vim.api.nvim_feedkeys(";+", "x", false)
+wait(function()
+	return log():find('POST projects/1/merge_requests/7/award_emoji {"name":"thumbsup"}', 1, true) ~= nil
+end, ";+ upvotes the MR")
 vim.api.nvim_win_set_cursor(0, { 3, 0 })
 vim.api.nvim_feedkeys("c", "x", false)
 type_comment("x3 too")
@@ -273,6 +304,20 @@ review.publish()
 check(select(2, log():gsub("POST projects/1/merge_requests/7/draft_notes {", "")) == posts, "publishing again posts nothing twice")
 
 review.close()
+
+-- Getting out of a broken review: windows closed by hand, then the plugin losing its state.
+vim.cmd("Review main")
+vim.cmd("only")
+vim.cmd("ReviewClose")
+check(#vim.api.nvim_list_tabpages() == 1 and vim.bo[fbuf].modifiable and vim.fn.maparg("c", "n", false, true).buffer ~= 1, ":ReviewClose after :only")
+vim.cmd("Review main")
+vim.api.nvim_set_current_win(wins().new)
+package.loaded.tuicr_review = nil
+require("tuicr_review").setup()
+vim.cmd("ReviewClose")
+check(#vim.api.nvim_list_tabpages() == 1 and vim.bo[fbuf].modifiable and vim.fn.maparg("c", "n", false, true).buffer ~= 1
+	and #vim.tbl_filter(function(b) return vim.api.nvim_buf_get_name(b):find("^review://") end, vim.api.nvim_list_bufs()) == 0,
+	":ReviewClose when the plugin has lost the review")
 say(failures == 0 and "all passed" or (failures .. " failed"))
 return failures
 end

@@ -45,8 +45,11 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `C` | Comment on the file | `C` |
 | `;c` | Comment on the whole review | `;c` |
 | `a` | Reply to the thread at the cursor: yours, an agent's, or a GitLab one. Put the cursor on the code line the thread hangs under | |
+| `i` | Edit your comment at the cursor; on GitLab too when it is there (published, draft, or a reply you posted) | `i` |
 | `dd` | Delete your comment at the cursor (a picker when there are several) | `dd` |
-| `x` | Resolve / reopen the GitLab thread at the cursor | |
+| `x` | Resolve / reopen the thread at the cursor: on GitLab when it is there, else marked beside the session | |
+| `;r` | React with an emoji to the GitLab thread at the cursor (again: take it back) | |
+| `;+` | 👍 the merge request (again: take it back); the panel shows the MR's reactions | |
 | `za` | Fold / unfold the thread (resolved threads start folded) | |
 | `m` / `M` | Next / previous comment, on into the next file | `m` / `M` |
 | `]` / `[` | Next / previous hunk, on into the next / previous file | `]` / `[` |
@@ -59,7 +62,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `;S` | Send unsent comments to Claude | |
 | `;P` | Publish your comments to the GitLab MR | (`:submit`) |
 | `q` | Close the review | (`:q`) |
-| `?` | Key help | `?` |
+| `?` | Help: keys by section and the commands (also `:ReviewHelp`) | `?` |
 
 `<C-w>h` / `<C-w>l` move between panes too. Vim motions, search and every LSP key (`gd`,
 `gr`, `K`, ...) work as usual; `]` and `[` are taken whole, so `]d`-style maps are not
@@ -76,7 +79,8 @@ Outside a review, these global maps open one or act on the open one:
 | `<leader>cc` `cf` `cg` `cd` | `:ReviewComment` `:ReviewFile` `:ReviewNote` `:ReviewDelete` | Comment on line / file / review, delete |
 | `<leader>cs` `cP` | `:ReviewSend` `:ReviewPublish` | Send to Claude, publish to GitLab |
 | `<leader>cn` `cp` `cq` | | Next / previous file, close |
-| | `:ReviewThreads` `:ReviewRefresh` `:ReviewClose` | |
+| | `:ReviewThreads` `:ReviewRefresh` `:ReviewHelp` | |
+| | `:ReviewClose` | Close the review. Always gets you out, even when the review is broken (see below) |
 
 The comment box submits with `:w` or `<C-s>`; `q` cancels.
 
@@ -134,7 +138,7 @@ Key names are the ones in `require("tuicr_review").config`.
 - **Threads:** every `c` starts a thread, so a line can carry several. `a` replies inside the
   thread at the cursor (a picker when the line has more than one); tuicr's comments have no
   parent, so which thread a reply belongs to is kept beside the session in
-  `<session>.threads.json`. Agents reply with `tuicr review add` at the same spot, so an
+  `<session>.threads.json` (with the local threads you resolved). Agents reply with `tuicr review add` at the same spot, so an
   agent's comment joins the latest thread there. Agent comments are marked `ai-generated`.
   Once your comment is on GitLab, its discussion's replies appear in your thread, `a` answers
   in that discussion and `x` resolves it. Replies you write before publishing go up with the
@@ -145,6 +149,10 @@ Key names are the ones in `require("tuicr_review").config`.
 - **Positions:** built like gitlab.nvim's: added lines get `new_line`, removed lines
   `old_line`, unchanged lines both; ranges get a `line_range` with `sha1(path)_old_new` line
   codes. A line GitLab refuses is posted as a note quoting `file:line`.
+- **Getting out:** `:ReviewClose` (and `q`) runs every step of closing guarded, then sweeps
+  up by markers the review leaves on its tab and on the buffers it made read-only: so it
+  restores the files, keys and layout even after an error, windows closed by hand, or the
+  plugin reloaded. An error inside the review is reported once, naming `:ReviewClose`.
 - **Safety:** publishing refuses when the checkout is not the MR head or has uncommitted
   changes. Agent replies are never posted, and nothing is posted twice
   (`<session>.gitlab.json` records what went up). Replies and resolving act on GitLab at once;
