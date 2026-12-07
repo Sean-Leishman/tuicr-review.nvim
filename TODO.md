@@ -57,8 +57,11 @@ copy (tuicr 0.30, sessions by path) differs.
 
 ## 5. Verification still owed
 
-- [ ] `:ReviewPublish` end to end on a throwaway MR on a real GitLab. Done against
-  `test/fake-glab` (drafts, bulk publish, no double post); needs `glab` installed and logged in.
+- [x] `:ReviewPublish` end to end on a throwaway MR (gitlab.com, Sean-Leishman/tuicr-review-test
+  !1, 2026-12-07): unchanged / added / removed lines, a range, a file comment, a review note
+  and a commit-view comment all landed with the right positions; one bulk publish, nothing
+  posted twice, agent replies kept local, dirty-tree guard refused; reply and resolve worked.
+  It found that commit-view drafts need `commit_id`, or GitLab moves them onto the MR head.
 - [x] Publish guard for a dirty tree (smoke test); the HEAD-is-not-MR-head guard was checked
   with a stubbed API on 2026-12-06.
 - [x] `:ReviewMR` on a colocated jj repo: `jj new <head>` lands on the MR head, and no

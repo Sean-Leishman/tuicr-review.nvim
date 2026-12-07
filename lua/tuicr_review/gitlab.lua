@@ -286,7 +286,8 @@ end
 function M.post(root, mr, comments, files, on_posted)
 	local failures = {}
 	for _, c in ipairs(comments) do
-		local body = { note = c.content }
+		-- Without commit_id GitLab moves a commit's comment onto the MR head when it publishes.
+		local body = { note = c.content, commit_id = c.refs and c.refs.head_sha or nil }
 		local where
 		if c.path and c.start_line then
 			body.position = M.position(root, mr, files[c.path] or { path = c.path }, c)
