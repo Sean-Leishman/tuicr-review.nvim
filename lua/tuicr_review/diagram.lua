@@ -26,38 +26,51 @@ local function source()
 	end
 end
 
-function M.show(file)
+-- The diagram as text lines, or nil and why not (lines too).
+function M.ascii(src)
 	if vim.fn.executable("mermaid-ascii") == 0 then
-		return notify("mermaid-ascii is not on PATH: https://github.com/AlexanderGrooff/mermaid-ascii", vim.log.levels.WARN)
+		return nil, "mermaid-ascii is not on PATH: https://github.com/AlexanderGrooff/mermaid-ascii"
 	end
-	local lines = file and file ~= "" and vim.fn.readfile(vim.fn.expand(file)) or source()
-	if not lines then
-		return notify("no ```mermaid block at the cursor", vim.log.levels.WARN)
-	end
-	local tmp = vim.fn.tempname()
-	vim.fn.writefile(lines, tmp)
-	local r = vim.system({ "mermaid-ascii", "-f", tmp }, { text = true }):wait()
-	vim.fn.delete(tmp)
+	local r = vim.system({ "mermaid-ascii", "-f", "-" }, { stdin = table.concat(src, "\n") .. "\n", text = true }):wait()
 	if r.code ~= 0 then
-		return notify(vim.trim(r.stderr ~= "" and r.stderr or r.stdout), vim.log.levels.ERROR)
+		return nil, vim.split(vim.trim(r.stderr ~= "" and r.stderr or r.stdout), "\n")
 	end
+	return vim.split(r.stdout, "\n", { trimempty = true })
+end
 
+-- Puts lines in the diagram split (full height on the right, then reused); returns its
+-- buffer. Keys a caller set for the previous drawing are dropped.
+function M.window(lines)
 	if not (buf and vim.api.nvim_buf_is_valid(buf)) then
 		buf = vim.api.nvim_create_buf(false, true)
 		vim.bo[buf].bufhidden = "hide"
 		vim.api.nvim_buf_set_name(buf, "review://diagram")
 	end
 	vim.bo[buf].modifiable = true
-	vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(r.stdout, "\n", { trimempty = true }))
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
 	vim.bo[buf].modifiable = false
-	if not (win and vim.api.nvim_win_is_valid(win)) then
-		win = vim.api.nvim_open_win(buf, false, { split = "right" })
+	pcall(vim.keymap.del, "n", "<CR>", { buffer = buf })
+	if not (win and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_tabpage(win) == vim.api.nvim_get_current_tabpage()) then
+		win = vim.api.nvim_open_win(buf, false, { split = "right", win = -1 })
 		vim.wo[win].wrap = false
 		vim.wo[win].number = false
 		vim.wo[win].relativenumber = false
 		vim.wo[win].signcolumn = "no"
 	end
 	vim.api.nvim_win_set_buf(win, buf)
+	return buf, win
+end
+
+function M.show(file)
+	local src = file and file ~= "" and vim.fn.readfile(vim.fn.expand(file)) or source()
+	if not src then
+		return notify("no ```mermaid block at the cursor", vim.log.levels.WARN)
+	end
+	local out, err = M.ascii(src)
+	if not out then
+		return notify(table.concat(err, "\n"), vim.log.levels.WARN)
+	end
+	M.window(out)
 end
 
 return M
