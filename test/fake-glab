@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Stands in for `glab api` in the smoke test: canned MR !7 replies, every call logged.
+# Env: GLAB_LOG (request log), MR_BASE / MR_HEAD (the MR's diff refs).
+set -euo pipefail
+[[ $1 == api ]] || { echo "fake glab: only api" >&2; exit 2; }
+shift
+method=GET path= input=
+while (($#)); do
+	case $1 in
+		--method) method=$2; shift 2 ;;
+		--header) shift 2 ;;
+		--input) input=$(cat); shift 2 ;;
+		*) path=$1; shift ;;
+	esac
+done
+printf '%s %s %s\n' "$method" "$path" "$input" >> "$GLAB_LOG"
+mr='{"iid":7,"project_id":1,"title":"Fix f","author":{"username":"alice"},"web_url":"https://gitlab.example/mr/7","source_branch":"feature","target_branch":"main","state":"opened","sha":"'$MR_HEAD'","diff_refs":{"base_sha":"'$MR_BASE'","start_sha":"'$MR_BASE'","head_sha":"'$MR_HEAD'"}}'
+case "$method $path" in
+	"GET projects/:id/merge_requests/7") echo "$mr" ;;
+	"GET projects/:id/repository/commits/"*) echo "[$mr]" ;;
+	"GET projects/1/merge_requests/7/discussions"*)
+		echo '[{"id":"d1","notes":[{"body":"Why 5?","author":{"username":"bob"},"created_at":"2026-12-07T10:00:00Z","resolvable":true,"resolved":false,"position":{"new_path":"f.lua","new_line":6,"head_sha":"'$MR_HEAD'"}}]},
+		       {"id":"d2","notes":[{"body":"Looks good overall","author":{"username":"bob"},"created_at":"2026-12-07T10:00:00Z","resolvable":true,"resolved":false}]}]' ;;
+	"GET projects/1/merge_requests/7/draft_notes"*) echo '[]' ;;
+	"POST projects/1/merge_requests/7/draft_notes") echo "{\"id\":$RANDOM}" ;;
+	"POST projects/1/merge_requests/7/draft_notes/bulk_publish") echo '' ;;
+	"POST projects/1/merge_requests/7/discussions/d1/notes") echo '{"id":99}' ;;
+	"PUT projects/1/merge_requests/7/discussions/"*) echo '{}' ;;
+	*) echo "fake glab: no reply for $method $path" >&2; exit 1 ;;
+esac

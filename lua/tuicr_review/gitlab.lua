@@ -229,8 +229,9 @@ function M.sha1(text)
 end
 
 -- A GitLab position for a tuicr comment (shape as in gitlab.nvim's comment_helpers.go).
+-- c.refs: the diff refs of the one commit a comment was written on, else the MR's.
 function M.position(root, mr, file, c)
-	local refs = mr.diff_refs
+	local refs = c.refs or mr.diff_refs
 	local old_path = file.old_path or file.path
 	local hs = hunks(root, refs, old_path, file.path)
 	local side = c.side == "old" and "old" or "new"
@@ -270,6 +271,15 @@ function M.discussions(root, mr)
 	return M.api(root, "GET", mr_path(mr, "/discussions?per_page=100"))
 end
 
+-- Replies and resolving act on the MR straight away; only new comments go through drafts.
+function M.reply(root, mr, discussion_id, body)
+	return M.api(root, "POST", mr_path(mr, "/discussions/" .. discussion_id .. "/notes"), { body = body })
+end
+
+function M.resolve(root, mr, discussion_id, resolved)
+	return M.api(root, "PUT", mr_path(mr, "/discussions/" .. discussion_id), { resolved = resolved })
+end
+
 -- Post each comment as a draft. A line GitLab refuses (outside the MR diff) or a file comment
 -- on an older GitLab goes up as a general draft that quotes where it was.
 -- comments: tuicr comments; files: path -> { path, old_path }. Returns posted, failures.
@@ -286,11 +296,12 @@ function M.post(root, mr, comments, files, on_posted)
 				c.side == "old" and " (old)" or ""
 			)
 		elseif c.path then
+			local refs = c.refs or mr.diff_refs
 			body.position = {
 				position_type = "file",
-				base_sha = mr.diff_refs.base_sha,
-				start_sha = mr.diff_refs.start_sha,
-				head_sha = mr.diff_refs.head_sha,
+				base_sha = refs.base_sha,
+				start_sha = refs.start_sha,
+				head_sha = refs.head_sha,
 				new_path = c.path,
 				old_path = (files[c.path] or {}).old_path or c.path,
 			}

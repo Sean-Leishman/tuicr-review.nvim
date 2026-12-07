@@ -89,12 +89,14 @@ function M.resolve_base(root, spec)
 	return vim.trim(sha), spec
 end
 
+M.EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
 local STATUS = { A = "added", M = "modified", T = "modified", D = "deleted", R = "renamed", C = "copied" }
 
--- Changed files, base -> working tree, untracked files included.
+-- Changed files, base -> working tree (untracked files included), or base -> `to` when given.
 -- Each: { path = new path, old_path = path at base, status = tuicr FileStatus }.
-function M.changed_files(root, base)
-	local out, err = M.git(root, { "diff", "--name-status", "-z", "-M", base })
+function M.changed_files(root, base, to)
+	local out, err = M.git(root, { "diff", "--name-status", "-z", "-M", base, to })
 	if not out then
 		return nil, err
 	end
@@ -110,7 +112,7 @@ function M.changed_files(root, base)
 			i = i + 2
 		end
 	end
-	local untracked = M.git(root, { "ls-files", "--others", "--exclude-standard", "-z" }) or ""
+	local untracked = to and "" or M.git(root, { "ls-files", "--others", "--exclude-standard", "-z" }) or ""
 	for _, path in ipairs(vim.split(untracked, "\0", { plain = true, trimempty = true })) do
 		table.insert(files, { status = "added", path = path })
 	end
@@ -118,6 +120,54 @@ function M.changed_files(root, base)
 		return a.path < b.path
 	end)
 	return files
+end
+
+-- Commits in base..head, oldest first: { sha, parent, subject, change? } (change: jj change
+-- id; parent: the first parent, or the empty tree for a root commit).
+function M.commits(root, base, head)
+	local out, err = M.git(root, { "log", "--reverse", "--format=%H%x09%P%x09%s", base .. ".." .. head })
+	if not out then
+		return nil, err
+	end
+	local list, by_sha = {}, {}
+	for sha, parents, subject in out:gmatch("(%x+)\t([^\t]*)\t([^\n]*)") do
+		local c = { sha = sha, parent = parents:match("%x+") or M.EMPTY_TREE, subject = subject }
+		table.insert(list, c)
+		by_sha[sha] = c
+	end
+	if #list > 0 and M.is_jj(root) then
+		local ids = M.jj(root, { "log", "--no-graph", "-r", base .. ".." .. head, "-T", 'commit_id ++ " " ++ change_id.shortest(8) ++ "\\n"' })
+		for sha, change in (ids or ""):gmatch("(%x+) (%S+)") do
+			if by_sha[sha] then
+				by_sha[sha].change = change
+			end
+		end
+	end
+	return list
+end
+
+-- A detached worktree at `sha`, outside the repo, for reviewing one commit with real files
+-- (so LSP attaches). One per repo, moved between commits so the language server is reused.
+function M.worktree(root, sha)
+	local dir = vim.fn.stdpath("cache") .. "/review/worktrees/" .. vim.fn.sha256(root):sub(1, 12)
+	if not vim.uv.fs_stat(dir .. "/.git") then
+		vim.fn.mkdir(vim.fn.fnamemodify(dir, ":h"), "p")
+		M.git(root, { "worktree", "prune" })
+		local _, err = M.git(root, { "worktree", "add", "--detach", "--force", dir, sha })
+		if err then
+			return nil, "git worktree add: " .. err
+		end
+		return dir
+	end
+	local _, err = M.git(dir, { "checkout", "--detach", "--force", sha })
+	if err then
+		return nil, "git checkout in worktree: " .. err
+	end
+	return dir
+end
+
+function M.remove_worktree(root, dir)
+	M.git(root, { "worktree", "remove", "--force", dir })
 end
 
 -- Lines of a file at the base commit; {} when it did not exist there.

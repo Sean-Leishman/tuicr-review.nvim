@@ -1,21 +1,63 @@
--- Code review in nvim, for agent diffs. Comments go into a tuicr session, so the rest of the
--- tuicr loop is unchanged: tuicr-popup turns them into a prompt, agents reply with
--- `tuicr review add`, and the replies show up here as virtual lines.
+-- Code review in nvim, for agent diffs and GitLab MRs. Comments go into a tuicr session, so
+-- the rest of the tuicr loop is unchanged: tuicr-popup turns them into a prompt, agents reply
+-- with `tuicr review add`, and the replies show up here under your comments.
 --
---   :Review [base]   open a review tab: file panel | old (base, read-only) | new (working tree)
---   :ReviewComment   comment on the line or visual range (side = the window you are in)
---   :ReviewFile      comment on the whole file      :ReviewNote   comment on the review
---   :ReviewDelete    delete a comment on this line  :ReviewSend   hand the review to the agent
---   :ReviewMR [iid]  check out a GitLab MR (picker without iid) and review it; also :Review !iid
---   :ReviewPublish   post your comments to the MR as drafts and publish them as one review
---   :ReviewClose
+-- A review is a tab: file panel | old (base, read-only) | new (real file: LSP, treesitter).
+-- Inside it the diff windows are read-only and take tuicr's single keys (`?` lists them).
 local git = require("tuicr_review.git")
 local session = require("tuicr_review.session")
 local gitlab = require("tuicr_review.gitlab")
+local threads = require("tuicr_review.threads")
 
 local M = {}
 local ns = vim.api.nvim_create_namespace("tuicr_review")
+local group = vim.api.nvim_create_augroup("tuicr_review", { clear = true })
 local S -- the open review, or nil
+local PANEL_WIDTH = 30
+local diff_text = vim.text and vim.text.diff or vim.diff
+
+M.config = {
+	-- Buffer-local keys in the review's windows, taken from tuicr where it has one (`;` is
+	-- tuicr's leader). false turns one off.
+	keys = {
+		comment = "c", -- line, or the visual range
+		file_comment = "C",
+		note = ";c", -- comment on the whole review
+		delete = "dd",
+		reply = "a",
+		resolve = "x", -- GitLab threads
+		fold = "za",
+		next_comment = "m",
+		prev_comment = "M",
+		next_file = "}",
+		prev_file = "{",
+		next_commit = ")",
+		prev_commit = "(",
+		reviewed = "r",
+		refresh = "R",
+		focus_next = "<Tab>",
+		focus_prev = "<S-Tab>",
+		threads = ";t",
+		send = ";S",
+		publish = ";P",
+		close = "q",
+		help = "?",
+	},
+	-- Global maps, the older <leader> set. `leader = false` drops all of them.
+	leader = {
+		open = "<leader>co",
+		mr = "<leader>cm",
+		comment = "<leader>cc",
+		file_comment = "<leader>cf",
+		note = "<leader>cg",
+		delete = "<leader>cd",
+		send = "<leader>cs",
+		publish = "<leader>cP",
+		next_file = "<leader>cn",
+		prev_file = "<leader>cp",
+		close = "<leader>cq",
+	},
+}
 
 local function notify(msg, level)
 	vim.notify(msg, level or vim.log.levels.INFO, { title = "review" })
@@ -23,6 +65,10 @@ end
 
 local function valid_win(win)
 	return win and vim.api.nvim_win_is_valid(win)
+end
+
+local function valid_buf(buf)
+	return buf and vim.api.nvim_buf_is_valid(buf)
 end
 
 -- Launched by tuicr-popup: it waits for nvim to exit, then sends the session's comments.
@@ -38,175 +84,410 @@ local function popup_report(text)
 	end
 end
 
+-- Path of a buffer's file in the tree under review: the checkout, or the commit's worktree.
 local function rel(buf)
 	local name = vim.api.nvim_buf_get_name(buf)
-	if S and name:sub(1, #S.root + 1) == S.root .. "/" then
-		return name:sub(#S.root + 2)
+	local root = S and S.view.root
+	if root and name:sub(1, #root + 1) == root .. "/" then
+		return name:sub(#root + 2)
 	end
 end
 
-local function file_index(path)
-	for i, f in ipairs(S.files) do
-		if f.path == path then
+local function cur_file()
+	return S and S.view.files[S.cur]
+end
+
+-- 1-based position of the commit on screen in S.commits; 0 for the whole range.
+local function commit_index()
+	for i, c in ipairs(S.commits) do
+		if c == S.view.commit then
 			return i
 		end
 	end
+	return 0
 end
 
-------------------------------------------------------------------------------- rendering
+------------------------------------------------------------------------------- highlights
 
-local function is_agent(c)
-	local who = c.author or "user"
-	return who:find("^agent") ~= nil or who:lower():find("claude") ~= nil
-end
-
-local function comment_lines(c)
-	local who, hl, tags = c.author or "user", "ReviewComment", {}
-	if c.remote then -- from GitLab: a discussion, or a draft made in gitlab.nvim / the web UI
-		hl = c.draft and "ReviewComment" or "ReviewRemote"
-		if c.draft then
-			table.insert(tags, "gitlab draft")
-		end
-		if c.outdated then
-			table.insert(tags, "outdated")
-		end
-	elseif is_agent(c) then
-		who, hl = who:gsub("^agent:%s*", ""), "ReviewAgent"
-	else
-		who = who == "user" and "you" or who
-		local posted = S.gl.posted[c.id]
-		if S.delivered[c.id] then
-			table.insert(tags, "sent")
-		end
-		if posted then
-			table.insert(tags, posted.published and "gitlab" or "gitlab draft")
-		elseif S.mr then
-			table.insert(tags, "draft")
-		end
-		if S.delivered[c.id] and (posted and posted.published or not S.mr) then
-			hl = "ReviewSent"
-		end
+local function blend(a, b, pct)
+	local function ch(c, shift)
+		return math.floor(c / 2 ^ shift) % 256
 	end
-	local tag = #tags > 0 and (" (" .. table.concat(tags, ", ") .. ")") or ""
-	local out = {}
-	for i, line in ipairs(vim.split(c.content, "\n", { plain = true })) do
-		local prefix = i == 1 and ("  ▎ %s%s: "):format(who, tag) or "  ▎   "
-		table.insert(out, { { prefix .. line, hl } })
+	local out = 0
+	for _, shift in ipairs({ 16, 8, 0 }) do
+		local v = ch(a, shift) + (ch(b, shift) - ch(a, shift)) * pct / 100
+		out = out + math.floor(v + 0.5) * 2 ^ shift
 	end
 	return out
 end
 
-local function render_buf(buf, comments)
-	if not vim.api.nvim_buf_is_valid(buf) then
+-- tuicr's catppuccin colours, blended into this colorscheme's background as tuicr does.
+local function set_highlights()
+	local bg = vim.api.nvim_get_hl(0, { name = "Normal", link = false }).bg or 0x1e1e2e
+	local green, red, yellow, blue, pink, overlay = 0xa6e3a1, 0xf38ba8, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x6c7086
+	local function hl(name, v)
+		v.default = true
+		vim.api.nvim_set_hl(0, name, v)
+	end
+	hl("ReviewAdd", { bg = blend(bg, green, 16) })
+	hl("ReviewAddText", { bg = blend(bg, green, 38) })
+	hl("ReviewDel", { bg = blend(bg, red, 16) })
+	hl("ReviewDelText", { bg = blend(bg, red, 38) })
+	hl("ReviewFiller", { fg = blend(bg, overlay, 45) })
+	hl("ReviewHunk", { fg = blue, italic = true })
+	hl("ReviewStatusAdded", { fg = green })
+	hl("ReviewStatusModified", { fg = yellow })
+	hl("ReviewStatusDeleted", { fg = red })
+	hl("ReviewStatusRenamed", { fg = pink })
+	hl("ReviewReviewed", { fg = green })
+	hl("ReviewCurrent", { link = "CursorLine" })
+	hl("ReviewHeader", { link = "Title" })
+	hl("ReviewComment", { link = "DiagnosticVirtualTextWarn" })
+	hl("ReviewAgent", { link = "DiagnosticVirtualTextInfo" })
+	hl("ReviewRemote", { link = "DiagnosticVirtualTextHint" })
+	hl("ReviewSent", { link = "Comment" })
+	hl("ReviewSign", { link = "DiagnosticWarn" })
+	hl("ReviewBorder", { fg = blend(bg, overlay, 80) })
+	hl("ReviewMeta", { link = "Comment" })
+	hl("ReviewBadge", { link = "Special" })
+end
+
+local WINHL = {
+	old = "DiffAdd:ReviewDel,DiffChange:ReviewDel,DiffText:ReviewDelText,DiffTextAdd:ReviewDelText,DiffDelete:ReviewFiller",
+	new = "DiffAdd:ReviewAdd,DiffChange:ReviewAdd,DiffText:ReviewAddText,DiffTextAdd:ReviewAddText,DiffDelete:ReviewFiller",
+}
+
+------------------------------------------------------------------------------- threads
+
+-- A thread is drawn in the view it was written in: a comment made on one commit only with
+-- that commit, one made on the whole range (and GitLab's, which are on the MR) only there.
+-- File and review comments do not depend on line numbers and show everywhere.
+local function in_view(t)
+	if not t.start_line then
+		return true
+	end
+	if t.remote then
+		return S.view.commit == nil
+	end
+	return t.commit == (S.view.commit and S.view.commit.sha)
+end
+
+local function folded(t)
+	if S.folded[t.key] ~= nil then
+		return S.folded[t.key]
+	end
+	return t.resolved == true
+end
+
+-- Hunks of the file on screen, as vim.diff indices { start_old, count_old, start_new, count_new }.
+local function hunks()
+	if not (valid_buf(S.old_buf) and valid_buf(S.new_buf)) then
+		return {}
+	end
+	local function text(buf)
+		return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n") .. "\n"
+	end
+	local algorithm = vim.o.diffopt:match("algorithm:(%a+)") or "myers"
+	return diff_text(text(S.old_buf), text(S.new_buf), { result_type = "indices", algorithm = algorithm })
+end
+
+-- The line on the other side that rows below `line` on side `from` should line up with.
+-- Inside a hunk that is the other side's last line of the hunk (filler follows it).
+local function other_line(hs, from, line)
+	local fs, fc, ts, tc = 3, 4, 1, 2
+	if from == "old" then
+		fs, fc, ts, tc = 1, 2, 3, 4
+	end
+	local delta = 0
+	for _, h in ipairs(hs) do
+		if h[fc] > 0 and line >= h[fs] and line < h[fs] + h[fc] then
+			return h[tc] > 0 and (h[ts] + h[tc] - 1) or h[ts]
+		end
+		local above = (h[fc] > 0 and h[fs] + h[fc] - 1 < line) or (h[fc] == 0 and h[fs] < line)
+		if not above then
+			break
+		end
+		delta = delta + (h[tc] - h[fc])
+	end
+	return line + delta
+end
+
+-- Blank rows below `line` (0: above the first line) so both sides keep scrolling in step.
+local function pad(buf, line, n)
+	if n <= 0 or not valid_buf(buf) then
 		return
 	end
-	vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+	local blank = {}
+	for i = 1, n do
+		blank[i] = { { "", "Normal" } }
+	end
+	local last = vim.api.nvim_buf_line_count(buf)
+	if line <= 0 then
+		vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, { virt_lines = blank, virt_lines_above = true })
+	else
+		vim.api.nvim_buf_set_extmark(buf, ns, math.min(line, last) - 1, 0, { virt_lines = blank })
+	end
+end
+
+-- Draw threads into a buffer. Returns { line, n } per block, for padding the other side.
+local function draw(buf, list, width)
+	local blocks = {}
+	if not valid_buf(buf) then
+		return blocks
+	end
 	local n = vim.api.nvim_buf_line_count(buf)
-	for _, c in ipairs(comments) do
-		if c.start_line then
-			local first = math.min(c.start_line, n) - 1
-			local last = math.min(c.end_line or c.start_line, n) - 1
+	for _, t in ipairs(list) do
+		local lines = threads.lines(t, width, folded(t))
+		if t.start_line then
+			local first = math.min(t.start_line, n) - 1
+			local last = math.min(t.end_line or t.start_line, n) - 1
 			for row = first, last do
 				vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { sign_text = "▎", sign_hl_group = "ReviewSign" })
 			end
-			vim.api.nvim_buf_set_extmark(buf, ns, last, 0, { virt_lines = comment_lines(c) })
-		else -- file comment
-			vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, { virt_lines = comment_lines(c), virt_lines_above = true })
+			vim.api.nvim_buf_set_extmark(buf, ns, last, 0, { virt_lines = lines })
+			table.insert(blocks, { line = last + 1, n = #lines })
+		else
+			vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, { virt_lines = lines, virt_lines_above = true })
+			table.insert(blocks, { line = 0, n = #lines })
 		end
 	end
+	return blocks
+end
+
+-- "@@ -a,b +c,d @@" above each hunk on both sides. Above the first line after a gap, so it
+-- sits before the filler and both sides get the same row.
+local function draw_hunk_headers(hs)
+	for _, h in ipairs(hs) do
+		local label = { { { ("@@ -%d,%d +%d,%d @@"):format(h[1], h[2], h[3], h[4]), "ReviewHunk" } } }
+		for _, side in ipairs({ { S.old_buf, h[1], h[2] }, { S.new_buf, h[3], h[4] } }) do
+			local buf, start, count = side[1], side[2], side[3]
+			local n = vim.api.nvim_buf_line_count(buf)
+			local row = count > 0 and start - 1 or start
+			if row < n then
+				vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { virt_lines = label, virt_lines_above = true })
+			else
+				vim.api.nvim_buf_set_extmark(buf, ns, n - 1, 0, { virt_lines = label })
+			end
+		end
+	end
+end
+
+------------------------------------------------------------------------------- panel, winbars
+
+local STATUS_HL = { a = "ReviewStatusAdded", m = "ReviewStatusModified", d = "ReviewStatusDeleted", r = "ReviewStatusRenamed", c = "ReviewStatusAdded" }
+
+-- Threads per file in the view on screen, and the review-level ones.
+local function counts()
+	local per_file, general = {}, {}
+	for _, t in ipairs(S.threads) do
+		if t.path and in_view(t) then
+			per_file[t.path] = (per_file[t.path] or 0) + 1
+		elseif not t.path then
+			table.insert(general, t)
+		end
+	end
+	return per_file, general
+end
+
+local function clip(text, width)
+	if vim.fn.strdisplaywidth(text) <= width then
+		return text
+	end
+	return vim.fn.strcharpart(text, 0, width - 1) .. "…"
 end
 
 local function render_panel()
-	if not (S.panel_buf and vim.api.nvim_buf_is_valid(S.panel_buf)) then
+	if not valid_buf(S.panel_buf) then
 		return
 	end
-	local counts, review = {}, {}
-	for _, list in ipairs({ S.comments, S.remote }) do
-		for _, c in ipairs(list) do
-			if c.path then
-				counts[c.path] = (counts[c.path] or 0) + 1
-			else
-				table.insert(review, c)
-			end
+	local width = valid_win(S.panel_win) and vim.api.nvim_win_get_width(S.panel_win) or PANEL_WIDTH
+	local lines, marks, rows = {}, {}, {}
+	local function add(text, hl, row_info)
+		table.insert(lines, clip(text, width))
+		if hl then
+			table.insert(marks, { #lines - 1, 0, -1, hl })
 		end
+		rows[#lines] = row_info
 	end
-	local lines = {}
 	if S.mr then
-		table.insert(lines, ("MR !%d %s"):format(S.mr.iid, S.mr.title or ""))
-		table.insert(lines, ("@%s  %s -> %s"):format(S.mr.author or "?", S.mr.source_branch or "?", S.mr.target_branch or "?"))
-		if (S.resolved or 0) > 0 then
-			table.insert(lines, ("%d resolved thread(s) hidden"):format(S.resolved))
-		end
+		add(("MR !%d %s"):format(S.mr.iid, S.mr.title or ""), "ReviewHeader")
+		add(("@%s %s → %s"):format(S.mr.author or "?", S.mr.source_branch or "?", S.mr.target_branch or "?"), "ReviewMeta")
 	else
-		table.insert(lines, ("Review %s (%s)"):format(S.spec, S.base:sub(1, 8)))
+		add("Review " .. (S.spec ~= "" and S.spec or "working tree"), "ReviewHeader")
+		add("base " .. S.base:sub(1, 8), "ReviewMeta")
 	end
-	table.insert(lines, "<CR> open  q close  R refresh")
-	table.insert(lines, "")
-	S.panel_first = #lines + 1
-	for i, f in ipairs(S.files) do
-		local mark = i == S.cur and ">" or " "
-		local n = counts[f.path] and ("  [%d]"):format(counts[f.path]) or ""
-		local name = f.status == "renamed" and (f.old_path .. " -> " .. f.path) or f.path
-		table.insert(lines, ("%s %s %s%s"):format(mark, f.status:sub(1, 1):upper(), name, n))
-	end
-	if #review > 0 then
-		table.insert(lines, "")
-		table.insert(lines, "Review notes:")
-		for _, c in ipairs(review) do
-			for _, l in ipairs(comment_lines(c)) do
-				table.insert(lines, l[1][1])
-			end
+	if #S.commits > 1 then
+		add("")
+		add(("Commits %d  ( )"):format(#S.commits), "ReviewHeader")
+		add((S.view.commit and "  " or "● ") .. "all commits", S.view.commit == nil and "ReviewCurrent" or nil, { commit = 0 })
+		for i, c in ipairs(S.commits) do
+			local current = S.view.commit == c
+			add(("%s%s %s"):format(current and "● " or "  ", c.change or c.sha:sub(1, 8), c.subject), current and "ReviewCurrent" or nil, { commit = i })
 		end
 	end
+	local per_file, general = counts()
+	local reviewed = 0
+	for _, f in ipairs(S.view.files) do
+		if S.meta.reviewed[f.path] then
+			reviewed = reviewed + 1
+		end
+	end
+	add("")
+	add(("Files %d/%d reviewed"):format(reviewed, #S.view.files), "ReviewHeader")
+	for i, f in ipairs(S.view.files) do
+		local letter = f.status:sub(1, 1)
+		local name = f.status == "renamed" and (f.old_path .. " → " .. f.path) or f.path
+		local n = per_file[f.path] and (" " .. per_file[f.path]) or ""
+		local check = S.meta.reviewed[f.path] and "✓" or " "
+		local text = ("%s%s %s %s%s"):format(i == S.cur and "▸" or " ", letter:upper(), check, name, n)
+		add(text, i == S.cur and "ReviewCurrent" or nil, { file = i })
+		table.insert(marks, { #lines - 1, #"▸", #"▸" + 1, STATUS_HL[letter] })
+		if check ~= " " then
+			table.insert(marks, { #lines - 1, #"▸" + 2, #"▸" + 2 + #"✓", "ReviewReviewed" })
+		end
+		if n ~= "" then
+			local len = #lines[#lines]
+			table.insert(marks, { #lines - 1, len - #n, len, "ReviewSign" })
+		end
+	end
+	if #general > 0 then
+		add("")
+		add(("General %d  ;t"):format(#general), "ReviewHeader")
+		for _, t in ipairs(general) do
+			local first = t.notes[1]
+			add(("  %s: %s"):format(first.author, (first.body:gsub("%s+", " "))), nil, { thread = t })
+		end
+	end
+	add("")
+	add("? keys", "ReviewMeta")
+	S.panel_rows = rows
 	vim.bo[S.panel_buf].modifiable = true
 	vim.api.nvim_buf_set_lines(S.panel_buf, 0, -1, false, lines)
 	vim.bo[S.panel_buf].modifiable = false
+	vim.api.nvim_buf_clear_namespace(S.panel_buf, ns, 0, -1)
+	for _, m in ipairs(marks) do
+		local row, from, to, hl = m[1], m[2], m[3], m[4]
+		if to == -1 then
+			vim.api.nvim_buf_set_extmark(S.panel_buf, ns, row, 0, { line_hl_group = hl })
+		else
+			pcall(vim.api.nvim_buf_set_extmark, S.panel_buf, ns, row, from, { end_col = to, hl_group = hl })
+		end
+	end
 end
 
--- Draw every comment: new-side ones in whatever buffer has that file loaded (so they follow
--- you through LSP jumps), old-side ones in the base buffer of the file on screen.
+local function esc(s)
+	return (s:gsub("%%", "%%%%"))
+end
+
+local function set_winbars()
+	local f = cur_file()
+	if not f then
+		return
+	end
+	local per_file = counts()
+	local label
+	if S.view.commit then
+		local i = commit_index()
+		label = ("commit %s %d/%d"):format(S.view.commit.change or S.view.commit.sha:sub(1, 8), i, #S.commits)
+	else
+		label = S.mr and ("MR !%d"):format(S.mr.iid) or ("all %s"):format(#S.commits == 1 and "1 commit" or (#S.commits .. " commits"))
+	end
+	local info = ("[%d/%d]%s%s · %s"):format(
+		S.cur,
+		#S.view.files,
+		S.meta.reviewed[f.path] and " ✓" or "",
+		per_file[f.path] and (" · " .. per_file[f.path] .. " thread" .. (per_file[f.path] == 1 and "" or "s")) or "",
+		label
+	)
+	if valid_win(S.old_win) then
+		vim.wo[S.old_win].winbar = ("%%#ReviewDelText# old %%* %%#Comment#%s:%%*%s"):format(S.view.base:sub(1, 8), esc(f.old_path or f.path))
+	end
+	if valid_win(S.new_win) then
+		local name = vim.api.nvim_win_get_buf(S.new_win) == S.new_buf and f.path or (rel(vim.api.nvim_win_get_buf(S.new_win)) or "")
+		vim.wo[S.new_win].winbar = ("%%#ReviewAddText# new %%* %s%s %%=%%#Comment#%s "):format(
+			esc(name),
+			f.status == "deleted" and " (deleted)" or "",
+			esc(info)
+		)
+	end
+	if valid_win(S.panel_win) then
+		vim.wo[S.panel_win].winbar = "%#Comment# files%*"
+	end
+end
+
+------------------------------------------------------------------------------- render
+
+-- Draw every thread: new-side ones in whatever buffer has that file of the tree under review
+-- loaded (so they follow you through LSP jumps), old-side ones in the base buffer on screen.
 local function render()
 	if not S then
 		return
 	end
+	S.threads = threads.build({
+		comments = S.comments,
+		remote = S.remote,
+		delivered = S.delivered,
+		posted = S.gl.posted,
+		mr = S.mr,
+	})
+	local cur = cur_file()
+	local width = math.min(100, (valid_win(S.new_win) and vim.api.nvim_win_get_width(S.new_win) or 80) - 8)
 	local by_path, old = {}, {}
-	local cur = S.files[S.cur]
-	local all = vim.list_extend(vim.list_slice(S.comments), S.remote)
-	for _, c in ipairs(all) do
-		if c.path then
-			if c.side == "old" then
-				if cur and c.path == cur.path then
-					table.insert(old, c)
+	for _, t in ipairs(S.threads) do
+		if t.path and in_view(t) then
+			if t.side == "old" then
+				if cur and t.path == (cur.path) then
+					table.insert(old, t)
 				end
 			else
-				by_path[c.path] = by_path[c.path] or {}
-				table.insert(by_path[c.path], c)
+				by_path[t.path] = by_path[t.path] or {}
+				table.insert(by_path[t.path], t)
 			end
 		end
 	end
 	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-		local path = vim.api.nvim_buf_is_loaded(buf) and rel(buf)
-		if path then
-			render_buf(buf, by_path[path] or {})
+		if vim.api.nvim_buf_is_loaded(buf) and buf ~= S.panel_buf then
+			vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
 		end
 	end
-	if S.old_buf then
-		render_buf(S.old_buf, old)
+	local new_blocks
+	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+		local path = vim.api.nvim_buf_is_loaded(buf) and rel(buf)
+		if path and by_path[path] then
+			local blocks = draw(buf, by_path[path], width)
+			if buf == S.new_buf then
+				new_blocks = blocks
+			end
+		end
 	end
-	if S.new_buf and cur and cur.status == "deleted" then
-		render_buf(S.new_buf, by_path[cur.path] or {})
+	if cur and cur.status == "deleted" and valid_buf(S.new_buf) then
+		new_blocks = draw(S.new_buf, by_path[cur.path] or {}, width)
+	end
+	local old_blocks = draw(S.old_buf, old, width)
+	if valid_buf(S.old_buf) and valid_buf(S.new_buf) then
+		local hs = hunks()
+		draw_hunk_headers(hs)
+		for _, b in ipairs(new_blocks or {}) do
+			pad(S.old_buf, b.line == 0 and 0 or other_line(hs, "new", b.line), b.n)
+		end
+		for _, b in ipairs(old_blocks) do
+			pad(S.new_buf, b.line == 0 and 0 or other_line(hs, "old", b.line), b.n)
+		end
 	end
 	render_panel()
+	set_winbars()
 end
 
--- GitLab threads and drafts for the MR under review (unresolved only; your own published
--- comments are shown once, as your local comment).
+------------------------------------------------------------------------------- data
+
+-- GitLab threads and drafts for the MR under review (your own published comments are shown
+-- once, as your local comment).
 local function load_remote()
 	if not (S and S.mr) then
 		return
 	end
 	local mr, root = S.mr, S.root
-	local remote, resolved = {}, 0
+	local remote = {}
 	local mine = {}
 	for _, c in ipairs(S.comments) do
 		local p = S.gl.posted[c.id]
@@ -214,9 +495,9 @@ local function load_remote()
 			mine[vim.trim(c.content)] = true
 		end
 	end
-	local function anchor(pos)
+	local function anchor(t, pos)
 		if not pos or not pos.new_path then
-			return {}
+			return t
 		end
 		local side = pos.new_line and "new" or (pos.old_line and "old" or nil)
 		local line = pos.new_line or pos.old_line
@@ -225,7 +506,9 @@ local function load_remote()
 		if lr and lr.start then
 			first = (side == "new" and lr.start.new_line or lr.start.old_line) or line
 		end
-		return { path = pos.new_path, side = side, start_line = first, end_line = line, outdated = pos.head_sha ~= mr.diff_refs.head_sha }
+		t.path, t.side, t.start_line, t.end_line = pos.new_path, side, first, line
+		t.outdated = pos.head_sha ~= mr.diff_refs.head_sha
+		return t
 	end
 	local discussions, err = gitlab.discussions(root, mr)
 	if not discussions then
@@ -244,16 +527,12 @@ local function load_remote()
 					is_mine = true
 				end
 			end
-			if first.resolved then
-				resolved = resolved + 1
-			elseif not (is_mine and #notes == 1) then
-				local parts = { body }
-				for i = 2, #notes do
-					table.insert(parts, ("↳ @%s: %s"):format(notes[i].author.username, notes[i].body))
+			if not (is_mine and #notes == 1) then
+				local t = { key = "gl:" .. d.id, id = d.id, remote = true, resolvable = first.resolvable, resolved = first.resolved, notes = {} }
+				for _, n in ipairs(notes) do
+					table.insert(t.notes, { kind = "remote", author = "@" .. n.author.username, body = n.body, time = n.created_at, tags = {} })
 				end
-				local item = anchor(first.position)
-				item.remote, item.author, item.content = true, "@" .. first.author.username, table.concat(parts, "\n")
-				table.insert(remote, item)
+				table.insert(remote, anchor(t, first.position))
 			end
 		end
 	end
@@ -263,12 +542,11 @@ local function load_remote()
 	end
 	for _, dn in ipairs(gitlab.drafts(root, mr) or {}) do
 		if not posted_ids[dn.id] then
-			local item = anchor(dn.position)
-			item.remote, item.draft, item.author, item.content = true, true, "you", dn.note or ""
-			table.insert(remote, item)
+			local t = { key = "gld:" .. dn.id, remote = true, draft = true, notes = { { kind = "user", author = "you", body = dn.note or "", tags = {} } } }
+			table.insert(remote, anchor(t, dn.position))
 		end
 	end
-	S.remote, S.resolved = remote, resolved
+	S.remote = remote
 end
 
 local function refresh(with_remote)
@@ -284,11 +562,15 @@ local function refresh(with_remote)
 			if vim.uv.fs_stat(review.session) then
 				notify("tuicr: " .. err, vim.log.levels.WARN)
 			end
-			list = {} -- tuicr drops a session file once its last comment is deleted
+			list = {} -- the session file was removed by hand, or tuicr failed: draw no comments
 		end
 		table.sort(list, function(a, b) -- replies after what they answer
 			return (a.created_at or "") < (b.created_at or "")
 		end)
+		S.meta = session.meta(S.session)
+		for _, c in ipairs(list) do
+			c.commit = S.meta.commit[c.id]
+		end
 		S.comments, S.delivered = list, session.delivered()
 		S.gl = gitlab.load(S.session)
 		if with_remote == true then
@@ -316,7 +598,107 @@ local function watch()
 	end)
 end
 
-------------------------------------------------------------------------------- layout
+------------------------------------------------------------------------------- read-only windows, keys
+
+local ACTIONS -- name -> { fn, desc, visual? }, filled in below the actions
+
+local function readonly()
+	notify(("Review windows are read-only: %s comments; edit the file in another tab"):format(M.config.keys.comment or ":ReviewComment"))
+end
+
+-- Keys that would start editing. Everything else that edits fails on 'nomodifiable'.
+local BLOCK = { "i", "a", "I", "A", "o", "O", "s", "S", "C", "R", "gi", "gI", "p", "P" }
+
+-- The diff windows are read-only and carry the review keys only while you are in them: the
+-- new side is the real file, which stays editable everywhere else. Buffer-local maps the
+-- buffer already had are put back afterwards.
+local function activate(buf)
+	if not S or S.active[buf] or not valid_buf(buf) then
+		return
+	end
+	local st = { modifiable = vim.bo[buf].modifiable, maps = {} }
+	S.active[buf] = st
+	if buf ~= S.panel_buf then
+		vim.bo[buf].modifiable = false
+	end
+	local seen = {}
+	local function map(mode, lhs, fn, desc)
+		if not seen[mode .. lhs] then -- a review key replacing a blocked one: keep the original
+			seen[mode .. lhs] = true
+			local prev = vim.fn.maparg(lhs, mode, false, true)
+			table.insert(st.maps, { mode = mode, lhs = lhs, prev = (prev.buffer == 1) and prev or nil })
+		end
+		vim.keymap.set(mode, lhs, fn, { buffer = buf, nowait = true, desc = desc })
+	end
+	if buf ~= S.panel_buf then
+		for _, lhs in ipairs(BLOCK) do
+			map("n", lhs, readonly, "read-only review")
+		end
+	end
+	for name, lhs in pairs(M.config.keys) do
+		local a = lhs and ACTIONS[name]
+		if a then
+			map("n", lhs, a.fn, a.desc)
+			if a.visual then
+				map("x", lhs, a.visual, a.desc)
+			end
+		end
+	end
+	if buf == S.panel_buf then
+		map("n", "<CR>", M.panel_select, "Open file, commit or thread")
+	end
+end
+
+local function deactivate(buf)
+	local st = S and S.active[buf]
+	if not st then
+		return
+	end
+	S.active[buf] = nil
+	if not valid_buf(buf) then
+		return
+	end
+	if buf ~= S.panel_buf then
+		vim.bo[buf].modifiable = st.modifiable
+	end
+	for _, m in ipairs(st.maps) do
+		pcall(vim.keymap.del, m.mode, m.lhs, { buffer = buf })
+		if m.prev then
+			vim.api.nvim_buf_call(buf, function()
+				vim.fn.mapset(m.mode, false, m.prev)
+			end)
+		end
+	end
+end
+
+local function sync()
+	if not S then
+		return
+	end
+	local win, buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+	if win == S.panel_win or win == S.old_win or win == S.new_win then
+		activate(buf)
+	end
+end
+
+local function layout()
+	if not (S and valid_win(S.panel_win) and valid_win(S.old_win) and valid_win(S.new_win)) then
+		return
+	end
+	vim.api.nvim_win_set_width(S.panel_win, PANEL_WIDTH)
+	vim.api.nvim_win_set_width(S.old_win, math.floor((vim.o.columns - PANEL_WIDTH - 2) / 2))
+end
+
+local WIN_OPTS = { "number", "relativenumber", "signcolumn", "cursorline", "foldcolumn", "wrap", "winhighlight", "fillchars", "winbar" }
+
+local function style(win, side)
+	local wo = vim.wo[win]
+	wo.number, wo.relativenumber, wo.signcolumn, wo.cursorline, wo.foldcolumn, wo.wrap = true, false, "yes:1", true, "0", false
+	wo.winhighlight = WINHL[side]
+	wo.fillchars = "diff:╱"
+end
+
+------------------------------------------------------------------------------- views
 
 local function scratch(name, lines, ft)
 	local buf = vim.fn.bufnr(name)
@@ -341,13 +723,12 @@ local function scratch(name, lines, ft)
 end
 
 function M.open_file(i)
-	if not S or not S.files[i] then
+	local f = S and S.view.files[i]
+	if not f then
 		return
 	end
 	S.cur = i
-	local f = S.files[i]
 	local ft = vim.filetype.match({ filename = f.path }) or ""
-
 	for _, win in ipairs({ S.old_win, S.new_win }) do
 		if valid_win(win) then
 			vim.api.nvim_win_call(win, function()
@@ -356,21 +737,19 @@ function M.open_file(i)
 		end
 	end
 
-	S.old_buf = scratch(("review://%s/%s"):format(S.base:sub(1, 8), f.old_path or f.path), git.show(S.root, S.base, f.old_path), ft)
+	S.old_buf = scratch(("review://%s/%s"):format(S.view.base:sub(1, 8), f.old_path or f.path), git.show(S.root, S.view.base, f.old_path), ft)
 	vim.api.nvim_win_set_buf(S.old_win, S.old_buf)
-
 	if f.status == "deleted" then
 		S.new_buf = scratch("review://deleted/" .. f.path, {}, ft)
 		vim.api.nvim_win_set_buf(S.new_win, S.new_buf)
 	else
 		vim.api.nvim_win_call(S.new_win, function()
-			vim.cmd.edit(vim.fn.fnameescape(S.root .. "/" .. f.path))
+			vim.cmd.edit(vim.fn.fnameescape(S.view.root .. "/" .. f.path))
 		end)
 		S.new_buf = vim.api.nvim_win_get_buf(S.new_win)
 	end
-
-	vim.wo[S.old_win].winbar = ("%%#Comment# old  %s:%s"):format(S.base:sub(1, 8), f.old_path or f.path)
-	vim.wo[S.new_win].winbar = ("%%#Title# new  %s%s"):format(f.path, f.status == "deleted" and " (deleted)" or "")
+	style(S.old_win, "old")
+	style(S.new_win, "new")
 	for _, win in ipairs({ S.old_win, S.new_win }) do
 		vim.api.nvim_win_call(win, function()
 			vim.cmd("diffthis")
@@ -382,37 +761,56 @@ function M.open_file(i)
 	end)
 	render()
 	if valid_win(S.panel_win) then
-		pcall(vim.api.nvim_win_set_cursor, S.panel_win, { S.panel_first + i - 1, 0 })
+		for row, info in pairs(S.panel_rows or {}) do
+			if info.file == i then
+				pcall(vim.api.nvim_win_set_cursor, S.panel_win, { row, 0 })
+			end
+		end
 	end
 end
 
-local function panel_open()
-	local row = vim.api.nvim_win_get_cursor(0)[1]
-	local i = row - S.panel_first + 1
-	if S.files[i] then
-		M.open_file(i)
+-- Show the whole range (commit 0 / nil) or one commit of it. A commit's new side is a
+-- worktree at that commit, so its files are real and LSP works there as well.
+function M.select_commit(i)
+	if not S then
+		return
+	end
+	local c = (i and i > 0) and S.commits[i] or nil
+	if c then
+		local wt, err = git.worktree(S.root, c.sha)
+		if not wt then
+			return notify(err, vim.log.levels.ERROR)
+		end
+		S.worktree = wt -- removed on close
+		local files, ferr = git.changed_files(S.root, c.parent, c.sha)
+		if not files then
+			return notify(ferr, vim.log.levels.ERROR)
+		end
+		if #files == 0 then
+			return notify(("Commit %s changes no files"):format(c.change or c.sha:sub(1, 8)))
+		end
+		vim.cmd("checktime")
+		S.view = { root = wt, base = c.parent, commit = c, files = files }
+	else
+		S.view = { root = S.root, base = S.base, files = S.files }
+	end
+	M.open_file(1)
+end
+
+function M.step_commit(d)
+	if not S or #S.commits == 0 then
+		return
+	end
+	M.select_commit((commit_index() + d) % (#S.commits + 1))
+end
+
+function M.step(d)
+	if S then
+		M.open_file((S.cur - 1 + d) % #S.view.files + 1)
 	end
 end
 
-local function setup_panel()
-	S.panel_buf = vim.api.nvim_create_buf(false, true)
-	vim.bo[S.panel_buf].buftype = "nofile"
-	vim.bo[S.panel_buf].bufhidden = "wipe"
-	vim.bo[S.panel_buf].filetype = "reviewpanel"
-	vim.api.nvim_win_set_buf(S.panel_win, S.panel_buf)
-	local wo = vim.wo[S.panel_win]
-	wo.number, wo.relativenumber, wo.signcolumn, wo.winfixwidth, wo.cursorline, wo.wrap = false, false, "no", true, true, false
-	local function map(lhs, fn)
-		vim.keymap.set("n", lhs, fn, { buffer = S.panel_buf, nowait = true })
-	end
-	map("<CR>", panel_open)
-	map("q", function()
-		M.close()
-	end)
-	map("R", function()
-		refresh(true)
-	end)
-end
+------------------------------------------------------------------------------- open, close
 
 local function fail(msg)
 	if popup_mode() then
@@ -490,6 +888,10 @@ function M.open_mr(iid)
 end
 
 start = function(root, base, used, mr)
+	local verr = session.check_version()
+	if verr then
+		return fail(verr)
+	end
 	local files, err = git.changed_files(root, base)
 	if not files then
 		return fail(err)
@@ -512,21 +914,27 @@ start = function(root, base, used, mr)
 	end
 
 	if S then
-		M.close()
+		M.close(true)
 	end
 	S = {
 		root = root,
 		base = base,
 		spec = used,
 		files = files,
+		commits = git.commits(root, base, git.head(root) or "HEAD") or {},
 		session = path,
 		comments = {},
 		remote = {},
+		threads = {},
 		delivered = {},
+		meta = session.meta(path),
+		folded = {},
+		active = {},
 		gl = gl,
 		mr = mr,
 		cur = 1,
 	}
+	S.view = { root = root, base = base, files = files }
 	if popup_mode() then
 		popup_report(path)
 	end
@@ -542,18 +950,35 @@ start = function(root, base, used, mr)
 	end
 	S.tab = vim.api.nvim_get_current_tabpage()
 	S.new_win = vim.api.nvim_get_current_win()
+	S.saved = { diffopt = vim.o.diffopt, win = {} }
+	for _, o in ipairs(WIN_OPTS) do
+		S.saved.win[o] = vim.wo[S.new_win][o]
+	end
+	if not vim.o.diffopt:find("linematch") then
+		vim.opt.diffopt:append("linematch:60")
+	end
+	if not vim.o.diffopt:find("inline") then
+		pcall(vim.opt.diffopt.append, vim.opt.diffopt, "inline:char") -- 0.12+
+	end
 	vim.cmd("leftabove vsplit")
 	S.old_win = vim.api.nvim_get_current_win()
-	vim.cmd("topleft 34vsplit")
+	vim.cmd("topleft " .. PANEL_WIDTH .. "vsplit")
 	S.panel_win = vim.api.nvim_get_current_win()
-	setup_panel()
-	render_panel()
+	S.panel_buf = vim.api.nvim_create_buf(false, true)
+	vim.bo[S.panel_buf].buftype = "nofile"
+	vim.bo[S.panel_buf].bufhidden = "wipe"
+	vim.bo[S.panel_buf].filetype = "reviewpanel"
+	vim.api.nvim_win_set_buf(S.panel_win, S.panel_buf)
+	local wo = vim.wo[S.panel_win]
+	wo.number, wo.relativenumber, wo.signcolumn, wo.winfixwidth, wo.cursorline, wo.wrap = false, false, "no", true, true, false
+	layout()
 	M.open_file(1)
 	watch()
 	refresh(true)
 end
 
--- keep_nvim: only clean up (the tab is already gone), even in popup mode.
+-- keep_nvim: only clean up, even in popup mode (the tab is already gone, or a new review
+-- replaces this one).
 function M.close(keep_nvim)
 	if not S then
 		return
@@ -562,24 +987,37 @@ function M.close(keep_nvim)
 		return vim.cmd("confirm qa")
 	end
 	local review = S
+	for buf in pairs(review.active) do
+		deactivate(buf)
+	end
 	S = nil
 	if review.timer then
 		review.timer:stop()
 		review.timer:close()
 	end
+	vim.o.diffopt = review.saved.diffopt
 	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
 		if vim.api.nvim_buf_is_valid(buf) then
 			vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-			if vim.api.nvim_buf_get_name(buf):find("^review://") then
+			local name = vim.api.nvim_buf_get_name(buf)
+			local in_worktree = review.worktree and name:sub(1, #review.worktree + 1) == review.worktree .. "/"
+			if name:find("^review://") or (in_worktree and not vim.bo[buf].modified) then
 				vim.api.nvim_buf_delete(buf, { force = true })
 			end
 		end
+	end
+	if review.worktree then
+		for _, client in ipairs(vim.lsp.get_clients()) do
+			if client.root_dir and client.root_dir:sub(1, #review.worktree) == review.worktree then
+				client:stop()
+			end
+		end
+		git.remove_worktree(review.root, review.worktree)
 	end
 	if review.tab and vim.api.nvim_tabpage_is_valid(review.tab) then
 		for _, win in ipairs(vim.api.nvim_tabpage_list_wins(review.tab)) do
 			vim.api.nvim_win_call(win, function()
 				vim.cmd("diffoff")
-				vim.wo.winbar = ""
 			end)
 		end
 		if #vim.api.nvim_list_tabpages() > 1 then
@@ -587,6 +1025,9 @@ function M.close(keep_nvim)
 		else -- the only tab: keep the file you were on, drop the panel and old side
 			if valid_win(review.new_win) then
 				vim.api.nvim_set_current_win(review.new_win)
+				for o, v in pairs(review.saved.win) do
+					vim.wo[review.new_win][o] = v
+				end
 			end
 			vim.cmd("silent! only")
 		end
@@ -622,7 +1063,8 @@ local function input(title, on_submit)
 			on_submit(text)
 		end
 	end
-	vim.api.nvim_create_autocmd("BufWriteCmd", { buffer = buf, callback = submit })
+	-- Scheduled: closing the box inside the autocmd would skip WinEnter for the review window.
+	vim.api.nvim_create_autocmd("BufWriteCmd", { buffer = buf, callback = vim.schedule_wrap(submit) })
 	vim.keymap.set({ "n", "i" }, "<C-s>", function()
 		vim.cmd("stopinsert")
 		submit()
@@ -634,38 +1076,61 @@ local function input(title, on_submit)
 	vim.cmd("startinsert")
 end
 
--- Where a comment typed in the current window goes: old side in the base buffer, new side
--- in any working-tree file of the repo (also ones reached by go-to-definition).
-local function here()
+local function need_review()
 	if not S then
 		notify("No review open (:Review)", vim.log.levels.WARN)
+	end
+	return S ~= nil
+end
+
+-- Where a comment typed in the current window goes: old side in the base buffer, new side
+-- in any file of the tree under review (also ones reached by go-to-definition).
+local function here()
+	if not need_review() then
 		return
 	end
 	local buf = vim.api.nvim_get_current_buf()
-	local cur = S.files[S.cur]
+	local cur = cur_file()
+	local commit = S.view.commit and S.view.commit.sha
 	if buf == S.old_buf then
-		return { file = cur.path, side = "old" }
+		return { file = cur.path, side = "old", commit = commit }
 	end
 	if buf == S.new_buf and cur.status == "deleted" then
-		return { file = cur.path, side = "new" }
+		return { file = cur.path, side = "new", commit = commit }
 	end
 	local path = rel(buf)
 	if not path then
-		notify("Not a file in the reviewed repo", vim.log.levels.WARN)
+		notify("Not a file in the reviewed tree", vim.log.levels.WARN)
 		return
 	end
-	return { file = path, side = "new" }
+	return { file = path, side = "new", commit = commit }
 end
 
 local function add(target, text)
-	local f = target.file and (S.files[file_index(target.file) or 0] or { path = target.file, status = "modified" })
-	local ok, err = session.ensure(S.session, S.root, S.base, f and { f } or {})
+	local files = {}
+	if target.file then
+		files[1] = { path = target.file, status = "modified" }
+		for _, f in ipairs(S.files) do
+			if f.path == target.file then
+				files[1] = f
+			end
+		end
+	end
+	local ok, err = session.ensure(S.session, S.root, S.base, files)
 	if not ok then
 		return notify(err, vim.log.levels.ERROR)
 	end
-	session.add(S.session, target, text, function(out, aerr)
+	local path = S.session
+	session.add(path, target, text, function(out, aerr)
 		if not out then
 			return notify("tuicr: " .. aerr, vim.log.levels.ERROR)
+		end
+		local okj, c = pcall(vim.json.decode, out)
+		if target.commit and okj and c.id then
+			local _, cerr = session.set_commit(path, c.id, target.commit)
+			if cerr then
+				notify(cerr, vim.log.levels.ERROR)
+			end
 		end
 		refresh()
 	end)
@@ -683,64 +1148,403 @@ function M.comment(line1, line2)
 	end)
 end
 
+local function comment_visual()
+	local a, b = vim.fn.line("v"), vim.fn.line(".")
+	vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
+	M.comment(a, b)
+end
+
 function M.file_comment()
 	local t = here()
 	if t then
 		input(t.file, function(text)
-			add({ file = t.file }, text)
+			add({ file = t.file, commit = t.commit }, text)
 		end)
 	end
 end
 
 function M.note()
-	if not S then
-		return notify("No review open (:Review)", vim.log.levels.WARN)
+	if need_review() then
+		input("review note", function(text)
+			add({}, text)
+		end)
 	end
-	input("review note", function(text)
-		add({}, text)
+end
+
+-- Threads drawn at the cursor, nearest first: ending on this line, then covering it, then
+-- the file's own threads (drawn above line 1).
+local function threads_here()
+	if not S then
+		return {}
+	end
+	local buf = vim.api.nvim_get_current_buf()
+	local cur = cur_file()
+	local side, path = "new", rel(buf)
+	if buf == S.old_buf then
+		side, path = "old", cur and cur.path
+	elseif buf == S.new_buf and cur and cur.status == "deleted" then
+		path = cur.path
+	end
+	if not path then
+		return {}
+	end
+	local row = vim.api.nvim_win_get_cursor(0)[1]
+	local ending, covering, file = {}, {}, {}
+	for _, t in ipairs(S.threads) do
+		if t.path == path and in_view(t) then
+			if not t.start_line then
+				table.insert(file, t)
+			elseif t.side == side and row >= t.start_line and row <= t.end_line then
+				table.insert(row == t.end_line and ending or covering, t)
+			end
+		end
+	end
+	return vim.list_extend(vim.list_extend(ending, covering), row == 1 and file or {})
+end
+
+local function pick_thread(list, prompt, cb)
+	if #list == 0 then
+		return notify("No thread here")
+	elseif #list == 1 then
+		return cb(list[1])
+	end
+	vim.ui.select(list, { prompt = prompt, format_item = threads.summary }, function(t)
+		if t then
+			cb(t)
+		end
+	end)
+end
+
+local function delete_from(list)
+	local notes = {}
+	for _, t in ipairs(list) do
+		for _, n in ipairs(t.notes) do
+			if n.mine and n.id and not n.published then
+				table.insert(notes, n)
+			end
+		end
+	end
+	if #notes == 0 then
+		return notify("None of your unpublished comments here")
+	end
+	local function del(n)
+		session.delete(S.session, n.id, function(_, err)
+			if err then
+				notify("tuicr: " .. err, vim.log.levels.ERROR)
+			end
+			refresh()
+		end)
+	end
+	if #notes == 1 then
+		return del(notes[1])
+	end
+	vim.ui.select(notes, {
+		prompt = "Delete comment",
+		format_item = function(n)
+			return ("%s: %s"):format(n.author, (n.body:gsub("\n", " ")))
+		end,
+	}, function(n)
+		if n then
+			del(n)
+		end
 	end)
 end
 
 function M.delete()
-	local t = here()
-	if not t then
-		return
+	if need_review() then
+		delete_from(threads_here())
 	end
-	local row = vim.api.nvim_win_get_cursor(0)[1]
-	local hits = vim.tbl_filter(function(c)
-		return c.path == t.file
-			and not (S.gl.posted[c.id] or {}).published
-			and (c.side or "new") == t.side
-			and c.start_line
-			and row >= c.start_line
-			and row <= (c.end_line or c.start_line)
-	end, S.comments)
-	if #hits == 0 then
-		return notify("No comment on this line")
+end
+
+local function reply_to(t)
+	if t.draft then
+		return notify("A GitLab draft: publish it first, or edit it in GitLab")
 	end
-	vim.ui.select(hits, {
-		prompt = "Delete comment",
-		format_item = function(c)
-			return ("%s: %s"):format(c.author or "you", (c.content:gsub("\n", " ")))
-		end,
-	}, function(c)
-		if c then
-			session.delete(S.session, c.id, function(_, err)
-				if err then
-					notify("tuicr: " .. err, vim.log.levels.ERROR)
-				end
-				refresh()
-			end)
+	input("reply: " .. threads.summary(t), function(text)
+		if t.remote then
+			local _, err = gitlab.reply(S.root, S.mr, t.id, text)
+			if err then
+				return notify("GitLab: " .. err, vim.log.levels.ERROR)
+			end
+			return refresh(true)
 		end
+		add({ file = t.path, line = t.start_line, end_line = t.end_line, side = t.side, commit = t.commit }, text)
 	end)
 end
+
+local function resolve(t)
+	if not (t.remote and t.id and t.resolvable) then
+		return notify("Only GitLab threads can be resolved")
+	end
+	local _, err = gitlab.resolve(S.root, S.mr, t.id, not t.resolved)
+	if err then
+		return notify("GitLab: " .. err, vim.log.levels.ERROR)
+	end
+	S.folded[t.key] = nil
+	refresh(true)
+end
+
+function M.reply()
+	if need_review() then
+		pick_thread(threads_here(), "Reply to", reply_to)
+	end
+end
+
+function M.resolve()
+	if need_review() then
+		pick_thread(threads_here(), "Resolve", resolve)
+	end
+end
+
+function M.fold()
+	if not need_review() then
+		return
+	end
+	local list = threads_here()
+	if #list == 0 then
+		return notify("No thread here")
+	end
+	for _, t in ipairs(list) do
+		S.folded[t.key] = not folded(t)
+	end
+	render()
+end
+
+-- Next/previous thread in this file, then on into the next file that has one.
+function M.jump(d)
+	if not need_review() then
+		return
+	end
+	local buf = vim.api.nvim_get_current_buf()
+	local side = buf == S.old_buf and "old" or "new"
+	local function rows_of(path)
+		local rows = {}
+		for _, t in ipairs(S.threads) do
+			if t.path == path and in_view(t) then
+				if not t.start_line then
+					rows[#rows + 1] = 1
+				elseif t.side == side then
+					rows[#rows + 1] = t.end_line
+				end
+			end
+		end
+		table.sort(rows)
+		return rows
+	end
+	local row = vim.api.nvim_win_get_cursor(0)[1]
+	local path = buf == S.old_buf and cur_file().path or rel(buf)
+	local rows = rows_of(path)
+	local from, to, step = 1, #rows, 1
+	if d < 0 then
+		from, to, step = #rows, 1, -1
+	end
+	for k = from, to, step do
+		if (d > 0 and rows[k] > row) or (d < 0 and rows[k] < row) then
+			return vim.api.nvim_win_set_cursor(0, { rows[k], 0 })
+		end
+	end
+	local n = #S.view.files
+	for k = 1, n do
+		local i = (S.cur - 1 + d * k) % n + 1
+		local other = rows_of(S.view.files[i].path)
+		if #other > 0 then
+			M.open_file(i)
+			if side == "old" then
+				vim.api.nvim_set_current_win(S.old_win)
+			end
+			return pcall(vim.api.nvim_win_set_cursor, 0, { d > 0 and other[1] or other[#other], 0 })
+		end
+	end
+	notify("No other comments")
+end
+
+function M.toggle_reviewed()
+	if not need_review() then
+		return
+	end
+	local f = cur_file()
+	if vim.api.nvim_get_current_buf() == S.panel_buf then
+		local info = S.panel_rows[vim.api.nvim_win_get_cursor(0)[1]]
+		f = info and info.file and S.view.files[info.file] or f
+	end
+	local ok, err = session.ensure(S.session, S.root, S.base, { f })
+	if ok then
+		ok, err = session.set_reviewed(S.session, f.path, not S.meta.reviewed[f.path])
+	end
+	if not ok then
+		return notify(err, vim.log.levels.ERROR)
+	end
+	refresh()
+end
+
+-- Go to a thread wherever it is: switching commit and file as needed.
+local function goto_thread(t)
+	if not t.path then
+		return
+	end
+	if t.start_line and not in_view(t) then
+		local want = 0
+		for i, c in ipairs(S.commits) do
+			if c.sha == t.commit then
+				want = i
+			end
+		end
+		M.select_commit(want)
+	end
+	for i, f in ipairs(S.view.files) do
+		if f.path == t.path then
+			if i ~= S.cur then
+				M.open_file(i)
+			end
+			vim.api.nvim_set_current_win(t.side == "old" and S.old_win or S.new_win)
+			return pcall(vim.api.nvim_win_set_cursor, 0, { t.end_line or 1, 0 })
+		end
+	end
+	notify(t.path .. " is not in this view")
+end
+
+-- Every thread, one per line: <CR> go to it, a reply, x resolve, dd delete, q close.
+function M.thread_list()
+	if not need_review() then
+		return
+	end
+	local list = vim.list_slice(S.threads)
+	table.sort(list, function(a, b)
+		return (a.path or "") < (b.path or "")
+	end)
+	if #list == 0 then
+		return notify("No comments yet")
+	end
+	local lines = {}
+	for i, t in ipairs(list) do
+		lines[i] = threads.summary(t)
+	end
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.bo[buf].bufhidden = "wipe"
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+	vim.bo[buf].modifiable = false
+	local width = math.min(120, vim.o.columns - 10)
+	local win = vim.api.nvim_open_win(buf, true, {
+		relative = "editor",
+		style = "minimal",
+		row = 3,
+		col = math.floor((vim.o.columns - width) / 2),
+		width = width,
+		height = math.min(#lines, vim.o.lines - 10),
+		border = "rounded",
+		title = " threads ",
+		footer = " <CR> go · a reply · x resolve · dd delete · q close ",
+		footer_pos = "right",
+	})
+	vim.wo[win].cursorline = true
+	local function current()
+		return list[vim.api.nvim_win_get_cursor(win)[1]]
+	end
+	local function close_then(fn)
+		return function()
+			local t = current()
+			vim.api.nvim_win_close(win, true)
+			fn(t)
+		end
+	end
+	local o = { buffer = buf, nowait = true }
+	vim.keymap.set("n", "<CR>", close_then(goto_thread), o)
+	vim.keymap.set("n", "a", close_then(reply_to), o)
+	vim.keymap.set("n", "x", close_then(resolve), o)
+	vim.keymap.set("n", "dd", close_then(function(t)
+		delete_from({ t })
+	end), o)
+	vim.keymap.set("n", "q", close_then(function() end), o)
+end
+
+function M.panel_select()
+	local info = S and S.panel_rows[vim.api.nvim_win_get_cursor(0)[1]]
+	if not info then
+		return
+	elseif info.file then
+		M.open_file(info.file)
+	elseif info.commit then
+		M.select_commit(info.commit)
+	elseif info.thread then
+		reply_to(info.thread)
+	end
+end
+
+function M.focus(d)
+	if not S then
+		return
+	end
+	local order = { S.panel_win, S.old_win, S.new_win }
+	local at = 0
+	for i, w in ipairs(order) do
+		if w == vim.api.nvim_get_current_win() then
+			at = i
+		end
+	end
+	local nxt = order[(at - 1 + d) % #order + 1]
+	if valid_win(nxt) then
+		vim.api.nvim_set_current_win(nxt)
+	end
+end
+
+local HELP_ORDER = {
+	"comment", "file_comment", "note", "reply", "delete", "resolve", "fold", "next_comment", "prev_comment",
+	"next_file", "prev_file", "next_commit", "prev_commit", "reviewed", "threads", "refresh",
+	"focus_next", "focus_prev", "send", "publish", "close", "help",
+}
+
+function M.help()
+	local lines = { "Review keys (in the review's windows)", "" }
+	for name in pairs(M.config.keys) do
+		if not vim.tbl_contains(HELP_ORDER, name) then
+			table.insert(HELP_ORDER, name)
+		end
+	end
+	for _, name in ipairs(HELP_ORDER) do
+		local lhs = M.config.keys[name]
+		if lhs and ACTIONS[name] then
+			table.insert(lines, ("  %-8s %s"):format(lhs, ACTIONS[name].desc))
+		end
+	end
+	vim.list_extend(lines, {
+		"",
+		"  ]c / [c  next / previous hunk",
+		"  <C-w>h/l move between panes",
+		"  gd K gr  LSP as usual (the diff windows are read-only)",
+		"  panel    <CR> opens the file, commit or thread under the cursor",
+	})
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.bo[buf].bufhidden = "wipe"
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+	vim.bo[buf].modifiable = false
+	local width = 0
+	for _, l in ipairs(lines) do
+		width = math.max(width, vim.fn.strdisplaywidth(l) + 2)
+	end
+	local win = vim.api.nvim_open_win(buf, true, {
+		relative = "editor",
+		style = "minimal",
+		row = 2,
+		col = math.floor((vim.o.columns - width) / 2),
+		width = width,
+		height = #lines,
+		border = "rounded",
+	})
+	for _, k in ipairs({ "q", "?", "<Esc>" }) do
+		vim.keymap.set("n", k, function()
+			vim.api.nvim_win_close(win, true)
+		end, { buffer = buf, nowait = true })
+	end
+end
+
+------------------------------------------------------------------------------- send, publish
 
 -- Popup mode: quitting is sending (tuicr-popup builds the prompt when nvim exits).
 -- Otherwise build the same prompt via `tuicr-popup --deliver`, paste it into the Claude
 -- pane of this tmux session (no Enter), or copy it when there is no single such pane.
 function M.send()
-	if not S then
-		return notify("No review open (:Review)", vim.log.levels.WARN)
+	if not need_review() then
+		return
 	end
 	if popup_mode() then
 		return vim.cmd("confirm qa")
@@ -780,8 +1584,8 @@ end
 -- Post your unposted comments to the MR as drafts, then publish every draft you have on it
 -- (also ones made in gitlab.nvim or the web UI) as one review. Agent replies stay local.
 function M.publish()
-	if not S then
-		return notify("No review open (:Review)", vim.log.levels.WARN)
+	if not need_review() then
+		return
 	end
 	local root = S.root
 	if not S.mr then
@@ -814,16 +1618,22 @@ function M.publish()
 		return notify("Uncommitted changes would shift line numbers; commit or stash them first", vim.log.levels.ERROR)
 	end
 	local pending = vim.tbl_filter(function(c)
-		return not is_agent(c) and not S.gl.posted[c.id]
+		return not threads.is_agent(c.author) and not S.gl.posted[c.id]
 	end, S.comments)
 	local base_ok = S.base == mr.diff_refs.base_sha
+	local parents = {}
+	for _, c in ipairs(S.commits) do
+		parents[c.sha] = c.parent
+	end
 	for _, c in ipairs(pending) do
-		if c.side == "old" and not base_ok then
-			c.start_line = nil -- old-side lines are from a different base: post as a quoted note
+		if c.commit and parents[c.commit] then
+			c.refs = { base_sha = parents[c.commit], start_sha = parents[c.commit], head_sha = c.commit }
+		elseif c.commit or (c.side == "old" and not base_ok) then
+			c.start_line = nil -- lines from a commit or base outside this MR: post as a quoted note
 		end
 	end
-	local others = #vim.tbl_filter(function(c)
-		return c.remote and c.draft
+	local others = #vim.tbl_filter(function(t)
+		return t.draft
 	end, S.remote)
 	if #pending == 0 and others == 0 then
 		return notify("Nothing to publish")
@@ -861,20 +1671,51 @@ function M.publish()
 	refresh(true)
 end
 
-function M.step(d)
-	if S then
-		M.open_file((S.cur - 1 + d) % #S.files + 1)
-	end
-end
-
 ------------------------------------------------------------------------------- setup
 
-function M.setup()
-	vim.api.nvim_set_hl(0, "ReviewComment", { link = "DiagnosticVirtualTextWarn", default = true })
-	vim.api.nvim_set_hl(0, "ReviewAgent", { link = "DiagnosticVirtualTextInfo", default = true })
-	vim.api.nvim_set_hl(0, "ReviewSent", { link = "Comment", default = true })
-	vim.api.nvim_set_hl(0, "ReviewSign", { link = "DiagnosticWarn", default = true })
-	vim.api.nvim_set_hl(0, "ReviewRemote", { link = "DiagnosticVirtualTextHint", default = true })
+ACTIONS = {
+	open = { fn = function() M.open() end, desc = "Open review" },
+	mr = { fn = function() M.open_mr() end, desc = "Review a GitLab MR" },
+	comment = {
+		fn = function()
+			local row = vim.api.nvim_win_get_cursor(0)[1]
+			M.comment(row, row)
+		end,
+		visual = comment_visual,
+		desc = "Comment on the line / selection",
+	},
+	file_comment = { fn = M.file_comment, desc = "Comment on the file" },
+	note = { fn = M.note, desc = "Comment on the review" },
+	delete = { fn = M.delete, desc = "Delete your comment here" },
+	reply = { fn = M.reply, desc = "Reply to the thread here" },
+	resolve = { fn = M.resolve, desc = "Resolve / reopen the GitLab thread here" },
+	fold = { fn = M.fold, desc = "Fold / unfold the thread here" },
+	next_comment = { fn = function() M.jump(1) end, desc = "Next comment" },
+	prev_comment = { fn = function() M.jump(-1) end, desc = "Previous comment" },
+	next_file = { fn = function() M.step(1) end, desc = "Next file" },
+	prev_file = { fn = function() M.step(-1) end, desc = "Previous file" },
+	next_commit = { fn = function() M.step_commit(1) end, desc = "Next commit (after the last: all)" },
+	prev_commit = { fn = function() M.step_commit(-1) end, desc = "Previous commit" },
+	reviewed = { fn = M.toggle_reviewed, desc = "Toggle file reviewed" },
+	refresh = { fn = function() refresh(true) end, desc = "Reload comments and GitLab threads" },
+	focus_next = { fn = function() M.focus(1) end, desc = "Next pane (panel, old, new)" },
+	focus_prev = { fn = function() M.focus(-1) end, desc = "Previous pane" },
+	threads = { fn = M.thread_list, desc = "All threads (general ones too)" },
+	send = { fn = M.send, desc = "Send unsent comments to Claude" },
+	publish = { fn = M.publish, desc = "Publish comments to the GitLab MR" },
+	close = { fn = function() M.close() end, desc = "Close the review" },
+	help = { fn = M.help, desc = "These keys" },
+}
+
+function M.setup(opts)
+	opts = opts or {}
+	M.config.keys = vim.tbl_extend("force", M.config.keys, opts.keys or {})
+	if opts.leader == false then
+		M.config.leader = {}
+	else
+		M.config.leader = vim.tbl_extend("force", M.config.leader, opts.leader or {})
+	end
+	set_highlights()
 
 	local cmd = vim.api.nvim_create_user_command
 	cmd("Review", function(o)
@@ -894,31 +1735,34 @@ function M.setup()
 		M.open_mr(o.args)
 	end, { nargs = "?", desc = "Check out and review a GitLab MR" })
 	cmd("ReviewPublish", M.publish, { desc = "Publish your comments to the GitLab MR" })
+	cmd("ReviewThreads", M.thread_list, { desc = "List every thread in the review" })
 	cmd("ReviewClose", function()
 		M.close()
 	end, { desc = "Close the review" })
 
-	local map = vim.keymap.set
-	map("n", "<leader>co", "<cmd>Review<CR>", { desc = "Open review" })
-	map("n", "<leader>cc", "<cmd>ReviewComment<CR>", { desc = "Comment line" })
-	map("x", "<leader>cc", ":ReviewComment<CR>", { desc = "Comment range" })
-	map("n", "<leader>cf", M.file_comment, { desc = "Comment file" })
-	map("n", "<leader>cg", M.note, { desc = "Comment review (general)" })
-	map("n", "<leader>cd", M.delete, { desc = "Delete comment" })
-	map("n", "<leader>cs", M.send, { desc = "Send review to agent" })
-	map("n", "<leader>cm", "<cmd>ReviewMR<CR>", { desc = "Review a GitLab MR" })
-	map("n", "<leader>cP", M.publish, { desc = "Publish review to GitLab MR" })
-	map("n", "<leader>cn", function()
-		M.step(1)
-	end, { desc = "Next file" })
-	map("n", "<leader>cp", function()
-		M.step(-1)
-	end, { desc = "Prev file" })
-	map("n", "<leader>cq", function()
-		M.close()
-	end, { desc = "Close review" })
+	for name, lhs in pairs(M.config.leader) do
+		local a = lhs and ACTIONS[name]
+		if a then
+			vim.keymap.set("n", lhs, a.fn, { desc = a.desc })
+			if name == "comment" then
+				vim.keymap.set("x", lhs, ":ReviewComment<CR>", { desc = a.desc })
+			end
+		end
+	end
 
+	vim.api.nvim_create_autocmd("ColorScheme", { group = group, callback = set_highlights })
+	vim.api.nvim_create_autocmd({ "WinEnter", "BufEnter" }, { group = group, callback = sync })
+	vim.api.nvim_create_autocmd({ "WinLeave", "BufLeave" }, {
+		group = group,
+		callback = function(ev)
+			if S then
+				deactivate(ev.event == "BufLeave" and ev.buf or vim.api.nvim_get_current_buf())
+			end
+		end,
+	})
+	vim.api.nvim_create_autocmd("VimResized", { group = group, callback = layout })
 	vim.api.nvim_create_autocmd("TabClosed", {
+		group = group,
 		callback = function()
 			if S and not vim.api.nvim_tabpage_is_valid(S.tab) then
 				S.tab = nil
@@ -927,6 +1771,7 @@ function M.setup()
 		end,
 	})
 	vim.api.nvim_create_autocmd("BufWinEnter", {
+		group = group,
 		callback = function()
 			if S then
 				render()
