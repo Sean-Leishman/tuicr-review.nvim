@@ -559,6 +559,16 @@ local function draw_stacked(hs)
 		local code = markdown.highlight(removed, lang, function(i, c)
 			local st = strong[i]
 			return (st and c >= st[1] and c <= st[2]) and "ReviewDelText" or "ReviewDel"
+		end, function(i)
+			-- no treesitter highlights for this language here: the old file's regex syntax
+			return vim.api.nvim_buf_call(S.old_buf, function()
+				local row, groups = os_ + i - 1, {}
+				for c = 1, #removed[i] do
+					local id = vim.fn.synIDtrans(vim.fn.synID(row, c, 1))
+					groups[c] = id > 0 and vim.fn.synIDattr(id, "name") or false
+				end
+				return groups
+			end)
 		end)
 		local blank = (" "):rep(gutter)
 		local virt = { { { blank, "Normal" }, { ("@@ -%d,%d +%d,%d @@"):format(os_, oc, ns_, nc), "ReviewHunk" } } }
@@ -2468,7 +2478,7 @@ function M.fold()
 	end
 	local list = threads_here()
 	if #list == 0 then
-		return notify("No thread here")
+		return vim.cmd("silent! normal! " .. vim.v.count1 .. "za") -- no thread: the code fold
 	end
 	for _, t in ipairs(list) do
 		S.folded[t.key] = not folded(t)
