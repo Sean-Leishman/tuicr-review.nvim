@@ -181,6 +181,37 @@ vim.api.nvim_feedkeys("?", "x", false)
 local help = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
 check(help:find("Navigation", 1, true) and help:find("GitLab", 1, true) and help:find(":ReviewClose", 1, true), "? shows the help in sections")
 vim.api.nvim_feedkeys("q", "x", false)
+ok = tuicr({ "add", "--session", path, "--target-file", "f.lua", "--line", "3", "--username", "agent: Claude", "--",
+	"Try this:\n```lua\nlocal x = 1\n```\nthen `x`, see ![shot](https://example.com/s.png)" })
+local chunks
+wait(function()
+	for _, m in ipairs(vim.api.nvim_buf_get_extmarks(fbuf, ns, 0, -1, { details = true })) do
+		for _, l in ipairs(m[4].virt_lines or {}) do
+			for _, ch in ipairs(l) do
+				if ch[1] == "local" then
+					chunks = l
+				end
+			end
+		end
+	end
+	return chunks ~= nil
+end, "a code block in a comment is drawn")
+local keyword = false
+for _, ch in ipairs(chunks or {}) do
+	if ch[1] == "local" and type(ch[2]) == "table" and vim.tbl_contains(ch[2], "@keyword.lua") then
+		keyword = true
+	end
+end
+check(keyword, "with treesitter highlighting")
+check(virt_text(fbuf):find("🖼 shot", 1, true) ~= nil, "an image shows as a marker")
+local opened
+vim.ui.open = function(url)
+	opened = url
+end
+vim.api.nvim_win_set_cursor(w.new, { 3, 0 })
+vim.api.nvim_feedkeys(";o", "x", false)
+check(opened == "https://example.com/s.png", ";o opens it")
+vim.api.nvim_win_set_cursor(w.new, { 5, 0 })
 check(height(w.old) == height(w.new), ("both sides the same height (%d / %d)"):format(height(w.old), height(w.new)))
 check(virt_text(vim.api.nvim_win_get_buf(w.old)):find("@@ -5,1 +5,1 @@", 1, true) ~= nil, "hunk headers on the old side")
 

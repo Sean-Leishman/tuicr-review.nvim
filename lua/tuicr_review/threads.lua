@@ -1,7 +1,11 @@
 -- Threads: local tuicr comments grouped by where they sit (a reply is a comment at the same
 -- anchor, which is also how agents answer), plus GitLab discussions and drafts. Drawn as
 -- blocks of virtual lines under the code they are about.
+local markdown = require("tuicr_review.markdown")
+
 local M = {}
+
+M.AUTHOR_COLOURS = 8 -- ReviewAuthor1..8, one per author other than you and agents
 
 local function is_agent(author)
 	author = author or "user"
@@ -26,23 +30,6 @@ function M.ago(iso, now)
 		return ("%dh ago"):format(diff / 3600)
 	end
 	return ("%dd ago"):format(diff / 86400)
-end
-
-function M.wrap(text, width)
-	local out = {}
-	for _, para in ipairs(vim.split(text or "", "\n", { plain = true })) do
-		local line = ""
-		for word in para:gmatch("%S+") do
-			if line ~= "" and vim.fn.strdisplaywidth(line .. " " .. word) > width then
-				table.insert(out, line)
-				line = word
-			else
-				line = line == "" and word or (line .. " " .. word)
-			end
-		end
-		table.insert(out, (para:match("^%s+") or "") .. line)
-	end
-	return out
 end
 
 -- GitLab's names for the reactions offered, and how they show.
@@ -122,7 +109,11 @@ function M.build(ctx)
 			table.insert(note.tags, "ai-generated")
 		else
 			note.kind, note.mine = "user", true
-			note.author = (c.author == nil or c.author == "user") and "you" or c.author
+			if c.author == nil or c.author == "user" then
+				note.author = ctx.me and ("@" .. ctx.me .. " (you)") or "you"
+			else
+				note.author = c.author
+			end
 			if ctx.delivered[c.id] then
 				table.insert(note.tags, "sent")
 			end
@@ -155,8 +146,25 @@ function M.build(ctx)
 	return list
 end
 
+-- The same colour for an author every time: you and agents have their own.
+local function author_hl(n)
+	if n.done then
+		return "ReviewSent"
+	elseif n.kind == "agent" then
+		return "ReviewAgent"
+	elseif n.kind == "user" then
+		return "ReviewComment"
+	end
+	local sum = 0
+	for i = 1, #(n.author or "") do
+		sum = (sum * 31 + n.author:byte(i)) % 2 ^ 24
+	end
+	return "ReviewAuthor" .. (sum % M.AUTHOR_COLOURS + 1)
+end
+
 -- Virtual lines for one thread. Resolved threads start folded.
-function M.lines(t, width, folded)
+-- opts: { base = project URL for relative links and images }
+function M.lines(t, width, folded, opts)
 	local first = t.notes[1]
 	local badges = {}
 	if t.draft then
@@ -168,14 +176,7 @@ function M.lines(t, width, folded)
 	if t.outdated then
 		table.insert(badges, "outdated")
 	end
-	local function hl(n)
-		if n.kind == "agent" then
-			return "ReviewAgent"
-		elseif n.kind == "remote" then
-			return "ReviewRemote"
-		end
-		return n.done and "ReviewSent" or "ReviewComment"
-	end
+	local hl = author_hl
 	if folded then
 		local text = (first.body or ""):gsub("%s+", " ")
 		if vim.fn.strdisplaywidth(text) > width - 20 then
@@ -203,12 +204,16 @@ function M.lines(t, width, folded)
 		local lead = i == 1 and "  ┌─ " or "  │  ↳ "
 		table.insert(out, {
 			{ lead, "ReviewBorder" },
-			{ n.author or "?", hl(n) },
+			{ n.author or "?", { hl(n), "ReviewBold" } },
 			{ #meta > 0 and (" · " .. table.concat(meta, " · ")) or "", "ReviewMeta" },
 		})
 		local indent = i == 1 and "" or "   "
-		for _, l in ipairs(M.wrap(n.body, width - 6 - #indent)) do
-			table.insert(out, { { "  │ ", "ReviewBorder" }, { indent .. l, hl(n) } })
+		local ft = t.path and vim.filetype.match({ filename = t.path }) or nil
+		local body = markdown.render(n.body, width - 6 - #indent, hl(n), { ft = ft, base = (opts or {}).base })
+		for _, chunks in ipairs(body) do
+			local line = { { "  │ ", "ReviewBorder" }, { indent, hl(n) } }
+			vim.list_extend(line, chunks)
+			table.insert(out, line)
 		end
 	end
 	table.insert(out, { { "  └─", "ReviewBorder" } })

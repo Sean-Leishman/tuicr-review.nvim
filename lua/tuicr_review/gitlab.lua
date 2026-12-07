@@ -7,27 +7,20 @@ local M = {}
 
 M.remote = "origin"
 
-local function glab(root, args, stdin)
-	if vim.fn.executable("glab") ~= 1 then
-		return nil, "glab is not installed (sudo dnf install glab; glab auth login)"
+local function api_args(method, path, body)
+	local args = { "glab", "api", "--method", method, path }
+	if body then
+		vim.list_extend(args, { "--header", "Content-Type: application/json", "--input", "-" })
 	end
-	local r = vim.system(vim.list_extend({ "glab" }, args), { text = true, cwd = root, stdin = stdin }):wait()
+	return args, body and vim.json.encode(body) or nil
+end
+
+local function parse(r)
 	if r.code ~= 0 then
 		local msg = vim.trim((r.stderr or "") ~= "" and r.stderr or (r.stdout or ""))
 		return nil, msg ~= "" and msg or ("glab exited " .. r.code)
 	end
-	return r.stdout or ""
-end
-
-function M.api(root, method, path, body)
-	local args = { "api", "--method", method, path }
-	if body then
-		vim.list_extend(args, { "--header", "Content-Type: application/json", "--input", "-" })
-	end
-	local out, err = glab(root, args, body and vim.json.encode(body) or nil)
-	if not out then
-		return nil, err
-	end
+	local out = r.stdout or ""
 	if vim.trim(out) == "" then
 		return {}
 	end
@@ -38,14 +31,53 @@ function M.api(root, method, path, body)
 	return v
 end
 
+function M.api(root, method, path, body)
+	if vim.fn.executable("glab") ~= 1 then
+		return nil, "glab is not installed (sudo dnf install glab; glab auth login)"
+	end
+	local args, stdin = api_args(method, path, body)
+	return parse(vim.system(args, { text = true, cwd = root, stdin = stdin }):wait())
+end
+
+-- The same, without waiting: cb(value, err) runs on the main loop. Several started together
+-- run in parallel.
+function M.api_async(root, method, path, body, cb)
+	if vim.fn.executable("glab") ~= 1 then
+		return cb(nil, "glab is not installed (sudo dnf install glab; glab auth login)")
+	end
+	local args, stdin = api_args(method, path, body)
+	vim.system(args, { text = true, cwd = root, stdin = stdin }, function(r)
+		vim.schedule(function()
+			cb(parse(r))
+		end)
+	end)
+end
+
 local function mr_path(mr, rest)
 	return ("projects/%d/merge_requests/%d%s"):format(mr.project_id, mr.iid, rest or "")
 end
 
 ------------------------------------------------------------------------------- MRs
 
-function M.list(root)
-	return M.api(root, "GET", "projects/:id/merge_requests?state=opened&per_page=100&order_by=updated_at")
+-- "projects/<group%2Fname>" from the remote's URL: glab's `:id` costs a lookup per call.
+local project_refs = {}
+local function project(root)
+	if not project_refs[root] then
+		local url = vim.trim(git.git(root, { "remote", "get-url", M.remote }) or "")
+		local path = url:match("^https?://[^/]+/(.-)%.git$")
+			or url:match("^https?://[^/]+/(.-)/?$")
+			or url:match("^[^@]+@[^:]+:(.-)%.git$")
+			or url:match("^ssh://[^/]+/(.-)%.git$")
+		project_refs[root] = path and ("projects/" .. path:gsub("/", "%%2F")) or "projects/:id"
+	end
+	return project_refs[root]
+end
+
+-- Open MRs, most recently updated first. scope: "all", "review" (you are a reviewer) or
+-- "mine" (you opened them).
+function M.list(root, scope, me)
+	local filter = ({ review = "&reviewer_username=" .. (me or ""), mine = "&scope=created_by_me" })[scope] or ""
+	return M.api(root, "GET", project(root) .. "/merge_requests?state=opened&per_page=100&order_by=updated_at" .. filter)
 end
 
 -- The fields a review needs, kept next to the tuicr session.
@@ -63,7 +95,7 @@ local function slim(mr)
 end
 
 function M.get(root, iid)
-	local mr, err = M.api(root, "GET", "projects/:id/merge_requests/" .. iid)
+	local mr, err = M.api(root, "GET", project(root) .. "/merge_requests/" .. iid)
 	if not mr then
 		return nil, err
 	end
@@ -79,7 +111,7 @@ function M.for_head(root)
 	if not head then
 		return nil, "no HEAD"
 	end
-	local list, err = M.api(root, "GET", "projects/:id/repository/commits/" .. head .. "/merge_requests")
+	local list, err = M.api(root, "GET", project(root) .. "/repository/commits/" .. head .. "/merge_requests")
 	if not list then
 		return nil, err
 	end
@@ -91,22 +123,25 @@ function M.for_head(root)
 	return nil, "No open MR has the checked-out commit as its head"
 end
 
--- Put the MR head in the working copy. Fetches refs/merge-requests/N/head from the target
--- project, so MRs from forks work, plus the target branch so the base commit exists locally.
+-- Fetch refs/merge-requests/N/head from the target project (so MRs from forks work); the
+-- MR's base is an ancestor of it. Returns the running process: start it, then :wait().
+function M.fetch(root, iid)
+	return vim.system({
+		"git",
+		"-C",
+		root,
+		"fetch",
+		M.remote,
+		("+refs/merge-requests/%s/head:refs/remotes/%s/mr/%s"):format(iid, M.remote, iid),
+	}, { text = true })
+end
+
+-- Put the fetched MR head in the working copy.
 --   git: switch to a local branch named like the source branch (gitlab.nvim finds the MR from
 --        it), creating it at the head; an existing branch elsewhere is never moved: detach.
 --   jj:  `jj new <head>`, leaving your current change where it is.
 function M.checkout(root, mr)
 	local head = mr.diff_refs.head_sha
-	local ok, err = git.git(root, {
-		"fetch",
-		M.remote,
-		("+refs/merge-requests/%d/head:refs/remotes/%s/mr/%d"):format(mr.iid, M.remote, mr.iid),
-		("+refs/heads/%s:refs/remotes/%s/%s"):format(mr.target_branch, M.remote, mr.target_branch),
-	})
-	if not ok then
-		return nil, "git fetch: " .. err
-	end
 	if git.head(root) == head and not git.dirty(root) then
 		return true
 	end
@@ -278,36 +313,37 @@ function M.toggle_award(root, mr, note_id, name, me)
 	return M.api(root, "POST", base, { name = name })
 end
 
--- Every reaction on the MR and its notes in one GraphQL call:
+-- Every reaction on the MR and its notes in one GraphQL call; cb gets
 -- { mr = { {name, user} }, notes = { [note id] = { {name, user} } } }.
-function M.reactions(root, mr)
+function M.reactions_async(root, mr, cb)
 	local path = (mr.web_url or ""):match("^https?://[^/]+/(.-)/%-/merge_requests/")
 	if not path then
-		return nil, "no project path in the MR's URL"
+		return cb(nil, "no project path in the MR's URL")
 	end
 	local q = "query($path: ID!, $iid: String!) { project(fullPath: $path) { mergeRequest(iid: $iid) {"
 		.. " awardEmoji { nodes { name user { username } } }"
 		.. " notes(first: 100) { nodes { id awardEmoji { nodes { name user { username } } } } } } } }"
-	local out, err = M.api(root, "POST", "graphql", { query = q, variables = { path = path, iid = tostring(mr.iid) } })
-	local m = out and out.data and out.data.project and out.data.project.mergeRequest
-	if not m then
-		return nil, err or "no MR in the GraphQL reply"
-	end
-	local function list(nodes)
-		local l = {}
-		for _, a in ipairs(nodes or {}) do
-			table.insert(l, { name = a.name, user = a.user and a.user.username })
+	M.api_async(root, "POST", "graphql", { query = q, variables = { path = path, iid = tostring(mr.iid) } }, function(out, err)
+		local m = out and out.data and out.data.project and out.data.project.mergeRequest
+		if not m then
+			return cb(nil, err or "no MR in the GraphQL reply")
 		end
-		return l
-	end
-	local res = { mr = list(m.awardEmoji and m.awardEmoji.nodes), notes = {} }
-	for _, n in ipairs(m.notes and m.notes.nodes or {}) do
-		local id = tonumber((n.id or ""):match("(%d+)$"))
-		if id then
-			res.notes[id] = list(n.awardEmoji and n.awardEmoji.nodes)
+		local function list(nodes)
+			local l = {}
+			for _, a in ipairs(nodes or {}) do
+				table.insert(l, { name = a.name, user = a.user and a.user.username })
+			end
+			return l
 		end
-	end
-	return res
+		local res = { mr = list(m.awardEmoji and m.awardEmoji.nodes), notes = {} }
+		for _, n in ipairs(m.notes and m.notes.nodes or {}) do
+			local id = tonumber((n.id or ""):match("(%d+)$"))
+			if id then
+				res.notes[id] = list(n.awardEmoji and n.awardEmoji.nodes)
+			end
+		end
+		cb(res)
+	end)
 end
 
 -- Your GitLab username, so your own notes read "you".
