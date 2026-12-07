@@ -243,16 +243,25 @@ function M.delete(path, id, cb)
 	call({ "delete", "--session", path, "--comment-id", id }, cb)
 end
 
--- Ids tuicr-popup has already sent to an agent.
+-- What tuicr-popup has sent to an agent: { [id] = the text sent, or true when it predates
+-- tuicr-popup keeping the text }.
 function M.delivered()
 	local set = {}
-	local file = (vim.env.XDG_DATA_HOME or vim.fn.expand("~/.local/share")) .. "/tuicr-popup/delivered-ids"
-	local f = io.open(file)
+	local dir = (vim.env.XDG_DATA_HOME or vim.fn.expand("~/.local/share")) .. "/tuicr-popup"
+	local f = io.open(dir .. "/delivered-ids")
 	if f then
 		for id in f:lines() do
 			set[id] = true
 		end
 		f:close()
+	end
+	f = io.open(dir .. "/delivered.json")
+	if f then
+		local ok, texts = pcall(vim.json.decode, f:read("*a"))
+		f:close()
+		for id, text in pairs(ok and type(texts) == "table" and texts or {}) do
+			set[id] = text
+		end
 	end
 	return set
 end
