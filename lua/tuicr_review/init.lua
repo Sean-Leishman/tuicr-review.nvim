@@ -653,7 +653,9 @@ local function fold_unchanged()
 	end)
 end
 
-local draw_view -- the thread popup, redrawn with everything else (defined with it below)
+local pane -- the threads pane, when open (see M.pane)
+local draw_pane -- redrawn with everything else (defined with the pane below)
+local goto_thread -- defined with the thread list
 
 -- Comments follow the code they were made on, as GitLab's do: when the lines at a comment
 -- no longer hold what it was made on, it moves to the nearest place that does; when they
@@ -786,7 +788,7 @@ local function render()
 		draw_stacked(hs)
 		render_panel()
 		set_winbars()
-		draw_view()
+		draw_pane()
 		return
 	end
 	local old_blocks = draw(S.old_buf, old, width)
@@ -810,7 +812,7 @@ local function render()
 	end
 	render_panel()
 	set_winbars()
-	draw_view()
+	draw_pane()
 end
 
 ------------------------------------------------------------------------------- data
@@ -1186,8 +1188,14 @@ local function layout()
 		return
 	end
 	vim.api.nvim_win_set_width(S.panel_win, PANEL_WIDTH)
+	local pane_width = 0
+	if pane and valid_win(pane.win) then
+		pane_width = math.max(45, math.floor(vim.o.columns * 0.3))
+		vim.api.nvim_win_set_width(pane.win, pane_width)
+	end
 	if valid_win(S.old_win) then
-		vim.api.nvim_win_set_width(S.old_win, math.floor((vim.o.columns - PANEL_WIDTH - 2) / 2))
+		local separators = pane_width > 0 and 3 or 2
+		vim.api.nvim_win_set_width(S.old_win, math.floor((vim.o.columns - PANEL_WIDTH - pane_width - separators) / 2))
 	end
 end
 
@@ -1810,7 +1818,7 @@ function M.close(keep_nvim)
 			pcall(deactivate, buf)
 		end
 	end
-	S = nil
+	S, pane = nil, nil
 	if review then
 		local ok, err = pcall(teardown, review)
 		if not ok then
@@ -2352,164 +2360,286 @@ function M.open_links()
 	end
 end
 
--- One thread as text in a popup, so the cursor can move from comment to comment (j/k, m/M,
--- the mouse) and the keys act on the comment under it.
-local view -- { win, buf, key, owner = { [row] = note index } }
+-- The threads pane, on the right: every thread in the review (this file's first), one per
+-- line, and below them the selected thread in full. Moving in the list follows the code to
+-- that thread; moving in the code selects the thread on the line. The keys act on the
+-- comment under the cursor in the thread, or on the selected thread from the list.
+-- pane: { win, buf, key = selected thread, list, list_row = { [row] = i }, owner = { [row] = note } }
 
-local function view_thread()
+local function pane_open()
+	return pane ~= nil and valid_win(pane.win)
+end
+
+local function pane_thread()
 	for _, t in ipairs(S and S.threads or {}) do
-		if view and t.key == view.key then
+		if pane and t.key == pane.key then
 			return t
 		end
 	end
 end
 
-local function close_view()
-	if view and vim.api.nvim_win_is_valid(view.win) then
-		vim.api.nvim_win_close(view.win, true)
+-- This file's threads first, then the other files', then the review-level ones.
+local function pane_list()
+	local cur = cur_file() and cur_file().path
+	local list = vim.list_slice(S.threads)
+	local function group(t)
+		return t.path == cur and 0 or (t.path and 1 or 2)
 	end
-	view = nil
+	table.sort(list, function(a, b)
+		if group(a) ~= group(b) then
+			return group(a) < group(b)
+		end
+		if (a.path or "") ~= (b.path or "") then
+			return (a.path or "") < (b.path or "")
+		end
+		return (a.start_line or 0) < (b.start_line or 0)
+	end)
+	return list
 end
 
-draw_view = function()
-	if not (view and vim.api.nvim_win_is_valid(view.win)) then
-		view = nil
+draw_pane = function()
+	if not pane_open() then
+		pane = nil
 		return
 	end
-	local t = view_thread()
-	if not t then
-		return close_view() -- its first comment was deleted
+	local width = vim.api.nvim_win_get_width(pane.win) - 1
+	pane.list = pane_list()
+	if not pane_thread() then
+		pane.key = pane.list[1] and pane.list[1].key
 	end
-	local width = vim.api.nvim_win_get_width(view.win) - 2
-	local lines, owner = threads.lines(t, width, false, { base = project_url() })
-	local rows = write_chunks(view.buf, lines)
-	view.owner = owner
-	vim.api.nvim_win_set_height(view.win, math.max(3, math.min(rows, vim.o.lines - 8)))
+	local lines, list_row, owner, selected_row = {}, {}, {}, nil
+	table.insert(lines, { { ("Threads %d"):format(#pane.list), "ReviewHeader" } })
+	local group
+	for i, t in ipairs(pane.list) do
+		if (t.path or "") ~= group then
+			group = t.path or ""
+			table.insert(lines, { { t.path or "review", "ReviewMeta" } })
+		end
+		local first = t.notes[1]
+		local where = not t.path and "" or (not t.start_line and "file") or (t.start_line == t.end_line and ("L" .. t.start_line)) or ("L%d-%d"):format(t.start_line, t.end_line)
+		local flags = (t.resolved and " ✓" or "") .. (t.outdated and " outdated" or "") .. (#t.notes > 1 and (" +" .. (#t.notes - 1)) or "")
+		local body = (first.body or ""):gsub("%s+", " ")
+		table.insert(lines, {
+			{ " " .. initial(first.author) .. " ", { threads.author_hl(first), "ReviewBold" } },
+			{ ("%-7s "):format(where), "ReviewMeta" },
+			{ vim.fn.strcharpart(body, 0, math.max(10, width - 12 - vim.fn.strdisplaywidth(flags))), (t.resolved or t.outdated) and "ReviewMeta" or "ReviewBody" },
+			{ flags, "ReviewMeta" },
+		})
+		list_row[#lines] = i
+		if t.key == pane.key then
+			selected_row = #lines
+		end
+	end
+	table.insert(lines, { { ("─"):rep(width), "ReviewMeta" } })
+	local t = pane_thread()
+	if t then
+		local tl, own = threads.lines(t, width - 2, false, { base = project_url() })
+		for k, l in ipairs(tl) do
+			table.insert(lines, l)
+			owner[#lines] = own[k]
+		end
+	else
+		table.insert(lines, { { "No comments yet: c on a line starts one", "ReviewMeta" } })
+	end
+	local cursor = vim.api.nvim_win_get_cursor(pane.win)
+	write_chunks(pane.buf, lines)
+	if selected_row then
+		vim.api.nvim_buf_set_extmark(pane.buf, ns, selected_row - 1, 0, { line_hl_group = "ReviewCurrent" })
+	end
+	pane.list_row, pane.owner, pane.selected_row = list_row, owner, selected_row
+	pcall(vim.api.nvim_win_set_cursor, pane.win, { math.min(cursor[1], #lines), 0 })
 end
 
-local function note_here()
-	local t = view_thread()
-	local i = t and view.owner[vim.api.nvim_win_get_cursor(0)[1]]
+-- Go to a thread in the code, staying in the pane.
+local function pane_follow(t)
+	if t.path and pane_open() then
+		goto_thread(t)
+		vim.api.nvim_set_current_win(pane.win)
+	end
+end
+
+local function pane_select(t, follow)
+	pane.key = t.key
+	draw_pane()
+	if follow then
+		pane_follow(t)
+	end
+end
+
+-- The comment under the cursor (in the thread below the list), with its thread.
+local function pane_note()
+	local t = pane_thread()
+	local i = t and pane.owner[vim.api.nvim_win_get_cursor(0)[1]]
 	return t, i and t.notes[i], i
 end
 
-local function view_jump(d)
-	local row = vim.api.nvim_win_get_cursor(0)[1]
-	local here = view.owner[row]
-	local n = vim.api.nvim_buf_line_count(view.buf)
-	local r = row + d
-	while r >= 1 and r <= n do
-		if view.owner[r] and view.owner[r] ~= here and view.owner[r - 1] ~= view.owner[r] then
-			return vim.api.nvim_win_set_cursor(0, { r, 0 })
-		end
-		r = r + d
+local function close_pane()
+	if pane_open() then
+		vim.api.nvim_win_close(pane.win, true)
 	end
+	pane = nil
+	layout()
 end
 
-function M.open_thread(t)
-	close_view()
-	local buf = vim.api.nvim_create_buf(false, true)
-	vim.bo[buf].bufhidden = "wipe"
-	vim.bo[buf].filetype = "reviewthread"
-	local width = math.min(110, vim.o.columns - 8)
-	local k = M.config.keys
-	local win = vim.api.nvim_open_win(buf, true, {
-		relative = "editor",
-		style = "minimal",
-		row = 2,
-		col = math.floor((vim.o.columns - width) / 2),
-		width = width,
-		height = 3,
-		border = "rounded",
-		title = " " .. threads.summary(t):match("^(%S+)") .. " ",
-		footer = (" %s edit · %s delete · %s reply · %s resolve · %s react · %s links · %s/%s next/prev · q close "):format(
-			k.edit or "-",
-			k.delete or "-",
-			k.reply or "-",
-			k.resolve or "-",
-			k.react or "-",
-			k.open_links or "-",
-			k.next_comment or "-",
-			k.prev_comment or "-"
-		),
-		footer_pos = "right",
-	})
-	vim.wo[win].cursorline = true
-	vim.wo[win].wrap = false
-	vim.wo[win].winhighlight = FLOAT_WINHL
-	view = { win = win, buf = buf, key = t.key, owner = {} }
-	draw_view()
-	local function map(lhs, fn)
-		if lhs then
-			vim.keymap.set("n", lhs, M.guard(fn), { buffer = buf, nowait = true })
-		end
+-- Open the pane (with the thread `key` selected), or close it when it is open and no
+-- thread is asked for.
+function M.pane(key)
+	if not need_review() then
+		return
 	end
-	map("q", close_view)
-	map("<Esc>", close_view)
-	map(k.next_comment, function()
-		view_jump(1)
-	end)
-	map(k.prev_comment, function()
-		view_jump(-1)
-	end)
-	map(k.edit, function()
-		local th, n = note_here()
-		if not n then
-			return
+	if pane_open() and not key then
+		return close_pane()
+	end
+	if not pane_open() then
+		local buf = vim.api.nvim_create_buf(false, true)
+		vim.bo[buf].bufhidden = "wipe"
+		vim.bo[buf].filetype = "reviewthreads"
+		local win
+		vim.api.nvim_win_call(S.new_win, function()
+			vim.cmd("botright vsplit")
+			win = vim.api.nvim_get_current_win()
+		end)
+		vim.api.nvim_win_set_buf(win, buf)
+		local wo = vim.wo[win]
+		wo.number, wo.relativenumber, wo.signcolumn, wo.foldcolumn, wo.statuscolumn = false, false, "no", "0", ""
+		wo.wrap, wo.cursorline, wo.winfixwidth, wo.fillchars = false, true, true, "eob: "
+		local k = M.config.keys
+		wo.winbar = ("%%#Comment# threads  <CR> go · %s reply · %s edit · %s resolve · %s close%%*"):format(k.reply or "-", k.edit or "-", k.resolve or "-", "q")
+		pane = { win = win, buf = buf, key = key, owner = {}, list_row = {}, list = {} }
+		layout()
+		local function map(lhs, fn)
+			if lhs then
+				vim.keymap.set("n", lhs, M.guard(fn), { buffer = buf, nowait = true })
+			end
 		end
-		if not ((n.mine and n.id) or (n.note_id and n.yours)) then
-			return notify("Only your own comments can be edited")
-		end
-		input("edit", function(text)
-			edit_note({ note = n, thread = th }, text)
-		end, n.body, th)
-	end)
-	map(k.delete, function()
-		local th, n = note_here()
-		if n then
-			delete_from({ { notes = { n } } })
-		end
-	end)
-	map(k.reply, function()
-		reply_to(view_thread())
-	end)
-	map(k.resolve, function()
-		resolve(view_thread())
-	end)
-	map(k.react, function()
-		local th, n, i = note_here()
-		if n then
-			react_to(n.note_id or (i == 1 and th.note_id) or nil)
-		end
-	end)
-	map(k.open_links, function()
-		local _, n = note_here()
-		if n then
-			open_links({ n })
-		end
-	end)
-	map(k.made, function()
-		local th = view_thread()
-		close_view()
-		show_made(th)
-	end)
-	vim.api.nvim_create_autocmd("WinLeave", {
-		buffer = buf,
-		callback = function()
-			-- a comment box opened from here comes back; anywhere else closes the view
-			vim.schedule(function()
-				local cur = vim.api.nvim_get_current_win()
-				if view and view.win ~= cur and vim.api.nvim_win_get_config(cur).relative == "" then
-					close_view()
+		map("q", close_pane)
+		map(k.threads, close_pane)
+		map("<CR>", function()
+			local i = pane.list_row[vim.api.nvim_win_get_cursor(0)[1]]
+			if i then
+				goto_thread(pane.list[i]) -- and stay in the code
+			end
+		end)
+		map(k.next_comment, function()
+			local row = pane.selected_row or 0
+			for r = row + 1, vim.api.nvim_buf_line_count(buf) do
+				if pane.list_row[r] then
+					vim.api.nvim_win_set_cursor(0, { r, 0 })
+					return pane_select(pane.list[pane.list_row[r]], true)
+				end
+			end
+		end)
+		map(k.prev_comment, function()
+			for r = (pane.selected_row or 1) - 1, 1, -1 do
+				if pane.list_row[r] then
+					vim.api.nvim_win_set_cursor(0, { r, 0 })
+					return pane_select(pane.list[pane.list_row[r]], true)
+				end
+			end
+		end)
+		map(k.reply, function()
+			local t = pane_thread()
+			if t then
+				reply_to(t)
+			end
+		end)
+		map(k.resolve, function()
+			local t = pane_thread()
+			if t then
+				resolve(t)
+			end
+		end)
+		map(k.edit, function()
+			local t, n = pane_note()
+			local items = n and own_notes({ { notes = { n } } }) or own_notes({ t })
+			if #items == 0 then
+				return notify("None of your comments here")
+			end
+			local function go(item)
+				input("edit", function(text)
+					edit_note({ note = item.note, thread = t }, text)
+				end, item.note.body, t)
+			end
+			if #items == 1 then
+				return go(items[1])
+			end
+			picker.select(items, {
+				prompt = "Edit comment",
+				format_item = function(item)
+					return ("%s: %s"):format(item.note.author, (item.note.body:gsub("\n", " ")))
+				end,
+			}, function(item)
+				if item then
+					go(item)
 				end
 			end)
-		end,
-	})
+		end)
+		map(k.delete, function()
+			local t, n = pane_note()
+			delete_from(n and { { notes = { n } } } or { t })
+		end)
+		map(k.react, function()
+			local t, n, i = pane_note()
+			if t then
+				react_to(n and (n.note_id or (i == 1 and t.note_id)) or t.note_id)
+			end
+		end)
+		map(k.open_links, function()
+			local t, n = pane_note()
+			if t then
+				open_links(n and { n } or t.notes)
+			end
+		end)
+		map(k.made, function()
+			local t = pane_thread()
+			if t then
+				show_made(t)
+			end
+		end)
+		-- Moving in the list selects (and follows the code to) the thread under the cursor.
+		vim.api.nvim_create_autocmd("CursorMoved", {
+			buffer = buf,
+			callback = M.guard(function()
+				local i = pane and pane.list_row[vim.api.nvim_win_get_cursor(0)[1]]
+				local t = i and pane.list[i]
+				if t and t.key ~= pane.key then
+					pane_select(t, true)
+				end
+			end),
+		})
+	end
+	if key then
+		pane.key = key
+	end
+	draw_pane()
+	vim.api.nvim_set_current_win(pane.win)
+	if pane.selected_row then
+		vim.api.nvim_win_set_cursor(pane.win, { pane.selected_row, 0 })
+	end
 end
 
+-- <CR> in the code: the thread here, in the pane.
 function M.thread_view()
 	if need_review() then
-		pick_thread(threads_here(), "Open thread", M.open_thread)
+		pick_thread(threads_here(), "Open thread", function(t)
+			M.pane(t.key)
+		end)
+	end
+end
+
+-- Moving in the code selects the thread on that line in the pane.
+function M.pane_follow_cursor()
+	if not (S and pane_open()) then
+		return
+	end
+	local win = vim.api.nvim_get_current_win()
+	if win ~= S.new_win and win ~= S.old_win then
+		return
+	end
+	local t = threads_here()[1]
+	if t and t.key ~= pane.key then
+		pane.key = t.key
+		draw_pane()
 	end
 end
 
@@ -2641,7 +2771,7 @@ function M.toggle_reviewed()
 end
 
 -- Go to a thread wherever it is: switching commit and file as needed.
-local function goto_thread(t)
+goto_thread = function(t)
 	if not t.path then
 		return
 	end
@@ -2666,61 +2796,6 @@ local function goto_thread(t)
 	notify(t.path .. " is not in this view")
 end
 
--- Every thread, one per line: <CR> go to it, a reply, x resolve, dd delete, q close.
-function M.thread_list()
-	if not need_review() then
-		return
-	end
-	local list = vim.list_slice(S.threads)
-	table.sort(list, function(a, b)
-		return (a.path or "") < (b.path or "")
-	end)
-	if #list == 0 then
-		return notify("No comments yet")
-	end
-	local lines = {}
-	for i, t in ipairs(list) do
-		lines[i] = threads.summary(t)
-	end
-	local buf = vim.api.nvim_create_buf(false, true)
-	vim.bo[buf].bufhidden = "wipe"
-	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-	vim.bo[buf].modifiable = false
-	local width = math.min(120, vim.o.columns - 10)
-	local win = vim.api.nvim_open_win(buf, true, {
-		relative = "editor",
-		style = "minimal",
-		row = 3,
-		col = math.floor((vim.o.columns - width) / 2),
-		width = width,
-		height = math.min(#lines, vim.o.lines - 10),
-		border = "rounded",
-		title = " threads ",
-		footer = " <CR> go · a reply · x resolve · dd delete · q close ",
-		footer_pos = "right",
-	})
-	vim.wo[win].cursorline = true
-	vim.wo[win].winhighlight = FLOAT_WINHL
-	local function current()
-		return list[vim.api.nvim_win_get_cursor(win)[1]]
-	end
-	local function close_then(fn)
-		return function()
-			local t = current()
-			vim.api.nvim_win_close(win, true)
-			fn(t)
-		end
-	end
-	local o = { buffer = buf, nowait = true }
-	vim.keymap.set("n", "<CR>", close_then(goto_thread), o)
-	vim.keymap.set("n", "a", close_then(reply_to), o)
-	vim.keymap.set("n", "x", close_then(resolve), o)
-	vim.keymap.set("n", "dd", close_then(function(t)
-		delete_from({ t })
-	end), o)
-	vim.keymap.set("n", "q", close_then(function() end), o)
-end
-
 function M.panel_select()
 	local info = S and S.panel_rows[vim.api.nvim_win_get_cursor(0)[1]]
 	if not info then
@@ -2730,7 +2805,7 @@ function M.panel_select()
 	elseif info.commit then
 		M.select_commit(info.commit)
 	elseif info.thread then
-		M.open_thread(info.thread)
+		M.pane(info.thread.key)
 	elseif info.url then
 		vim.ui.open(info.url)
 	end
@@ -3021,8 +3096,8 @@ ACTIONS = {
 	layout = { fn = M.toggle_layout, desc = "Stacked / side by side (like tuicr's :diff)" },
 	versions = { fn = M.versions, desc = "Changes since an earlier version (MR versions, or HEADs seen)" },
 	made = { fn = M.made, desc = "The code as it was when the thread here was made" },
-	thread = { fn = M.thread_view, desc = "Open the thread here: move through its comments and act on each" },
-	threads = { fn = M.thread_list, desc = "All threads (general ones too)" },
+	thread = { fn = M.thread_view, desc = "The thread here, in the threads pane" },
+	threads = { fn = function() M.pane() end, desc = "Threads pane: every thread, the selected one in full" },
 	open_links = { fn = M.open_links, desc = "Open the thread's images and links in the browser" },
 	send = { fn = M.send, desc = "Send unsent comments to Claude" },
 	publish = { fn = M.publish, desc = "Publish comments to the GitLab MR" },
@@ -3059,7 +3134,9 @@ function M.setup(opts)
 		M.open_mr(o.args)
 	end, { nargs = "?", desc = "Check out and review a GitLab MR" })
 	cmd("ReviewPublish", M.publish, { desc = "Publish your comments to the GitLab MR" })
-	cmd("ReviewThreads", M.thread_list, { desc = "List every thread in the review" })
+	cmd("ReviewThreads", function()
+		M.pane()
+	end, { desc = "Open / close the threads pane" })
 	cmd("ReviewClose", function()
 		M.close()
 	end, { desc = "Close the review (always works, even when it is broken)" })
@@ -3089,6 +3166,7 @@ function M.setup(opts)
 		end),
 	})
 	vim.api.nvim_create_autocmd("VimResized", { group = group, callback = M.guard(layout) })
+	vim.api.nvim_create_autocmd("CursorMoved", { group = group, callback = M.guard(M.pane_follow_cursor) })
 	vim.api.nvim_create_autocmd("TabClosed", {
 		group = group,
 		callback = function()

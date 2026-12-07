@@ -53,7 +53,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `c` | New thread on the line, or the visual selection. The side is the window you are in | `c` |
 | `C` | Comment on the file | `C` |
 | `;c` | Comment on the whole review | `;c` |
-| `<CR>` | Open the thread at the cursor as text: `j`/`k`, `m`/`M` or the mouse move from comment to comment, and `i` `dd` `;r` `;o` act on the one under the cursor (`a`, `x` on the thread) | |
+| `<CR>` | The thread at the cursor, selected in the threads pane | |
 | `a` | Reply to the thread at the cursor: yours, an agent's, or a GitLab one. Put the cursor on the code line the thread hangs under | |
 | `i` | Edit your comment at the cursor; on GitLab too when it is there (published, draft, or a reply you posted) | `i` |
 | `dd` | Delete your comment at the cursor (a picker when there are several) | `dd` |
@@ -67,10 +67,10 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `}` / `{` | Next / previous file | `}` / `{` |
 | `)` / `(` | Next / previous commit; past the last comes the whole range | `)` / `(` |
 | `;v` | Changes since an earlier version: an MR's pushed versions and every HEAD the review has seen (after Claude's next round, or a rebase) | |
-| `;m` | The code as it was when the thread at the cursor was made, the thread on its own line (also in the thread view) | |
+| `;m` | The code as it was when the thread at the cursor was made, the thread on its own line (also in the threads pane) | |
 | `r` | Toggle the file reviewed (stored in the tuicr session) | `r` |
 | `;o` | Open the thread's images and links in the browser | |
-| `;t` | Every thread in one list, general ones too: `<CR>` go, `a` reply, `x` resolve, `dd` delete | |
+| `;t` | Threads pane on the right: every thread (this file's first), the selected one in full below. Moving in the list follows the code; moving in the code selects the thread on that line. In it, `<CR>` goes to the thread, `a` `i` `dd` `x` `;r` `;o` `;m` act on the comment under the cursor or the selected thread, `m`/`M` step threads, `q` closes | |
 | `R` | Reload comments and GitLab threads | (`:e`) |
 | `<Tab>` / `<S-Tab>` | Next / previous pane: panel, old, new | `<Tab>` |
 | `;S` | Send unsent comments to Claude | |

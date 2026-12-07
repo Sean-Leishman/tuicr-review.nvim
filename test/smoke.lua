@@ -186,10 +186,17 @@ wait(function()
 end, "x again reopens it")
 pick = "second point"
 vim.api.nvim_feedkeys("\r", "x", false)
-check(vim.bo.filetype == "reviewthread", "<CR> opens the thread as text")
-vim.api.nvim_feedkeys("m", "x", false)
+check(vim.bo.filetype == "reviewthreads", "<CR> opens the thread in the threads pane")
+local pane_lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+local reply_row
+for r, l in ipairs(pane_lines) do
+	if l:find("reply, edited", 1, true) and not l:find("^ %u ") then
+		reply_row = r
+	end
+end
+vim.api.nvim_win_set_cursor(0, { reply_row or 1, 0 })
 vim.api.nvim_feedkeys("i", "x", false)
-check(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n") == "reply, edited", "m moves to the next comment, i edits that one")
+check(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n") == "reply, edited", "i in the pane edits the comment under the cursor")
 type_comment("reply, edited twice")
 wait(function()
 	return virt_text(fbuf):find("reply, edited twice", 1, true) ~= nil
