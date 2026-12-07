@@ -43,6 +43,7 @@ M.config = {
 		focus_next = "<Tab>",
 		focus_prev = "<S-Tab>",
 		threads = ";t",
+		open_links = ";o", -- images and links in the thread, in the browser
 		send = ";S",
 		publish = ";P",
 		close = "q",
@@ -147,6 +148,17 @@ local function set_highlights()
 	hl("ReviewReviewed", { fg = green })
 	hl("ReviewCurrent", { link = "CursorLine" })
 	hl("ReviewHeader", { link = "Title" })
+	-- Other authors: catppuccin colours on the same background as your comments.
+	local vt_bg = vim.api.nvim_get_hl(0, { name = "DiagnosticVirtualTextWarn", link = false }).bg
+	local palette = { 0xf5c2e7, 0xcba6f7, 0xfab387, 0x94e2d5, 0x89dceb, 0xb4befe, 0xa6e3a1, 0xf2cdcd }
+	for i = 1, threads.AUTHOR_COLOURS do
+		hl("ReviewAuthor" .. i, { fg = palette[i], bg = vt_bg })
+	end
+	hl("ReviewBold", { bold = true })
+	hl("ReviewItalic", { italic = true })
+	hl("ReviewLink", { underline = true })
+	hl("ReviewInlineCode", { fg = 0xfab387, bg = blend(vt_bg or bg, overlay, 25) })
+	hl("ReviewCode", { bg = blend(bg, overlay, 14) })
 	hl("ReviewComment", { link = "DiagnosticVirtualTextWarn" })
 	hl("ReviewAgent", { link = "DiagnosticVirtualTextInfo" })
 	hl("ReviewRemote", { link = "DiagnosticVirtualTextHint" })
@@ -243,6 +255,11 @@ local function pad(buf, line, n)
 	end
 end
 
+-- The MR's project page, which GitLab's relative upload links hang off.
+local function project_url()
+	return S.mr and (S.mr.web_url or ""):match("^(.-)/%-/merge_requests/") or nil
+end
+
 -- Draw threads into a buffer. Returns { line, n } per block, for padding the other side.
 local function draw(buf, list, width)
 	local blocks = {}
@@ -251,7 +268,7 @@ local function draw(buf, list, width)
 	end
 	local n = vim.api.nvim_buf_line_count(buf)
 	for _, t in ipairs(list) do
-		local lines = threads.lines(t, width, folded(t))
+		local lines = threads.lines(t, width, folded(t), { base = project_url() })
 		if t.start_line then
 			local first = math.min(t.start_line, n) - 1
 			local last = math.min(t.end_line or t.start_line, n) - 1
@@ -461,6 +478,7 @@ local function render()
 		remote = S.remote,
 		delivered = S.delivered,
 		posted = S.gl.posted,
+		me = S.me,
 		parents = S.thread_state.parents,
 		resolved = S.thread_state.resolved,
 		linked = S.linked,
@@ -517,13 +535,40 @@ end
 
 ------------------------------------------------------------------------------- data
 
+local apply_remote
+
 -- GitLab threads and drafts for the MR under review (your own published comments are shown
--- once, as your local comment).
-local function load_remote()
+-- once, as your local comment), loaded in the background: the calls run in parallel and
+-- done() runs when they are all back.
+local function load_remote(done)
 	if not (S and S.mr) then
-		return
+		return done()
 	end
-	local mr, root = S.mr, S.root
+	local review, mr, root = S, S.mr, S.root
+	local got, waiting = {}, 4
+	local function back(name)
+		return function(v, err)
+			got[name], got[name .. "_err"] = v, err
+			waiting = waiting - 1
+			if waiting == 0 and S == review then
+				apply_remote(got)
+				done()
+			end
+		end
+	end
+	if S.me then
+		back("me")({ username = S.me })
+	else
+		gitlab.api_async(root, "GET", "user", nil, back("me"))
+	end
+	gitlab.reactions_async(root, mr, back("reactions"))
+	gitlab.api_async(root, "GET", ("projects/%d/merge_requests/%d/discussions?per_page=100"):format(mr.project_id, mr.iid), nil, back("discussions"))
+	gitlab.api_async(root, "GET", ("projects/%d/merge_requests/%d/draft_notes?per_page=100"):format(mr.project_id, mr.iid), nil, back("drafts"))
+end
+
+-- Turn what load_remote fetched into threads.
+apply_remote = function(got)
+	local mr = S.mr
 	local remote = {}
 	local mine = {} -- published text -> local comment id
 	for _, c in ipairs(S.comments) do
@@ -548,12 +593,12 @@ local function load_remote()
 		t.outdated = pos.head_sha ~= mr.diff_refs.head_sha
 		return t
 	end
-	S.me = S.me or gitlab.me(root)
-	local reactions = gitlab.reactions(root, mr) or { mr = {}, notes = {} }
+	S.me = S.me or (got.me and got.me.username)
+	local reactions = got.reactions or { mr = {}, notes = {} }
 	S.mr_reactions = reactions.mr
-	local discussions, err = gitlab.discussions(root, mr)
+	local discussions = got.discussions
 	if not discussions then
-		notify("GitLab: " .. err, vim.log.levels.WARN)
+		notify("GitLab: " .. tostring(got.discussions_err), vim.log.levels.WARN)
 	end
 	for _, d in ipairs(discussions or {}) do
 		local notes = vim.tbl_filter(function(n)
@@ -571,10 +616,11 @@ local function load_remote()
 			end
 			local replies = {}
 			for i, n in ipairs(notes) do
-				local name = n.author.username == S.me and "you" or ("@" .. n.author.username)
+				local yours = n.author.username == S.me
 				replies[i] = {
-					kind = "remote",
-					author = name,
+					kind = yours and "user" or "remote",
+					yours = yours,
+					author = "@" .. n.author.username .. (yours and " (you)" or ""),
 					body = n.body,
 					time = n.created_at,
 					tags = {},
@@ -610,9 +656,9 @@ local function load_remote()
 	for _, p in pairs(S.gl.posted) do
 		posted_ids[p.draft_id] = true
 	end
-	for _, dn in ipairs(gitlab.drafts(root, mr) or {}) do
+	for _, dn in ipairs(got.drafts or {}) do
 		if not posted_ids[dn.id] then
-			local t = { key = "gld:" .. dn.id, remote = true, draft = true, notes = { { kind = "user", author = "you", body = dn.note or "", tags = {} } } }
+			local t = { key = "gld:" .. dn.id, remote = true, draft = true, notes = { { kind = "user", author = S.me and ("@" .. S.me .. " (you)") or "you", body = dn.note or "", tags = {} } } }
 			table.insert(remote, anchor(t, dn.position))
 		end
 	end
@@ -644,10 +690,10 @@ local function refresh(with_remote)
 		end
 		S.comments, S.delivered = list, session.delivered()
 		S.gl = gitlab.load(S.session)
-		if with_remote == true then
-			load_remote()
-		end
 		render()
+		if with_remote == true then
+			load_remote(render)
+		end
 	end)
 end
 
@@ -954,29 +1000,20 @@ function M.open_mr(iid)
 		return fail(rerr)
 	end
 	if not iid or iid == "" then
-		local list, err = gitlab.list(root)
-		if not list then
-			return fail("GitLab: " .. err)
-		end
-		if #list == 0 then
-			return fail("No open merge requests")
-		end
-		return vim.ui.select(list, {
-			prompt = "Review merge request",
-			format_item = function(mr)
-				return ("!%d %s (@%s) %s -> %s"):format(mr.iid, mr.title, mr.author.username, mr.source_branch, mr.target_branch)
-			end,
-		}, function(choice)
-			if choice then
-				M.open_mr(tostring(choice.iid))
-			end
+		return require("tuicr_review.picker").pick_mr(root, function(mr)
+			M.open_mr(tostring(mr.iid))
 		end)
 	end
 	notify(("Fetching MR !%s ..."):format(iid))
 	vim.cmd.redraw()
+	local fetch = gitlab.fetch(root, iid) -- runs while the MR's details load
 	local mr, err = gitlab.get(root, iid)
+	local fetched = fetch:wait()
 	if not mr then
 		return fail("GitLab: " .. err)
+	end
+	if fetched.code ~= 0 then
+		return fail("git fetch: " .. vim.trim(fetched.stderr or ""))
 	end
 	local ok, cerr = gitlab.checkout(root, mr)
 	if not ok then
@@ -1491,7 +1528,7 @@ local function own_notes(list)
 	local out = {}
 	for _, t in ipairs(list) do
 		for _, n in ipairs(t.notes) do
-			if (n.mine and n.id) or (n.note_id and n.author == "you") then
+			if (n.mine and n.id) or (n.note_id and n.yours) then
 				table.insert(out, { note = n, thread = t })
 			end
 		end
@@ -1598,6 +1635,35 @@ function M.react()
 	if need_review() then
 		pick_thread(threads_here(), "React to", react_to)
 	end
+end
+
+-- Images and links in the threads at the cursor, opened with the system's opener (the
+-- browser): a terminal cannot draw images inside virtual lines.
+function M.open_links()
+	if not need_review() then
+		return
+	end
+	local links = {}
+	for _, t in ipairs(threads_here()) do
+		for _, n in ipairs(t.notes) do
+			vim.list_extend(links, require("tuicr_review.markdown").links(n.body, project_url()))
+		end
+	end
+	if #links == 0 then
+		return notify("No links or images in this thread")
+	elseif #links == 1 then
+		return vim.ui.open(links[1].url)
+	end
+	vim.ui.select(links, {
+		prompt = "Open",
+		format_item = function(l)
+			return l.label .. "  " .. l.url
+		end,
+	}, function(l)
+		if l then
+			vim.ui.open(l.url)
+		end
+	end)
 end
 
 -- 👍 on the MR itself; again to take it back.
@@ -1822,7 +1888,7 @@ end
 -- Sections like tuicr's `?`.
 local HELP = {
 	{ "Navigation", { "next_hunk", "prev_hunk", "next_file", "prev_file", "next_comment", "prev_comment", "next_commit", "prev_commit", "focus_next", "focus_prev" } },
-	{ "Comments", { "comment", "file_comment", "note", "reply", "edit", "delete", "fold", "threads" } },
+	{ "Comments", { "comment", "file_comment", "note", "reply", "edit", "delete", "fold", "threads", "open_links" } },
 	{ "Review", { "reviewed", "refresh", "send", "close", "help" } },
 	{ "GitLab", { "publish", "resolve", "react", "upvote" } },
 }
@@ -2084,6 +2150,7 @@ ACTIONS = {
 	focus_next = { fn = function() M.focus(1) end, desc = "Next pane (panel, old, new)" },
 	focus_prev = { fn = function() M.focus(-1) end, desc = "Previous pane" },
 	threads = { fn = M.thread_list, desc = "All threads (general ones too)" },
+	open_links = { fn = M.open_links, desc = "Open the thread's images and links in the browser" },
 	send = { fn = M.send, desc = "Send unsent comments to Claude" },
 	publish = { fn = M.publish, desc = "Publish comments to the GitLab MR" },
 	close = { fn = function() M.close() end, desc = "Close the review" },

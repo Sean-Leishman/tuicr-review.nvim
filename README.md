@@ -56,6 +56,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `}` / `{` | Next / previous file | `}` / `{` |
 | `)` / `(` | Next / previous commit; past the last comes the whole range | `)` / `(` |
 | `r` | Toggle the file reviewed (stored in the tuicr session) | `r` |
+| `;o` | Open the thread's images and links in the browser | |
 | `;t` | Every thread in one list, general ones too: `<CR>` go, `a` reply, `x` resolve, `dd` delete | |
 | `R` | Reload comments and GitLab threads | (`:e`) |
 | `<Tab>` / `<S-Tab>` | Next / previous pane: panel, old, new | `<Tab>` |
@@ -75,7 +76,7 @@ Outside a review, these global maps open one or act on the open one:
 | Key | Command | |
 |---|---|---|
 | `<leader>co` | `:Review [rev]` | Review the working tree against HEAD (or HEAD~1 when clean), or against the merge base with `rev` |
-| `<leader>cm` | `:ReviewMR [iid]` | Pick or check out a GitLab MR and review it against its own base; also `:Review !iid` |
+| `<leader>cm` | `:ReviewMR [iid]` | Review a GitLab MR against its own base; without `iid` a picker (Telescope with a preview when installed; `<C-s>` cycles all open / waiting for your review / opened by you); also `:Review !iid` |
 | `<leader>cc` `cf` `cg` `cd` | `:ReviewComment` `:ReviewFile` `:ReviewNote` `:ReviewDelete` | Comment on line / file / review, delete |
 | `<leader>cs` `cP` | `:ReviewSend` `:ReviewPublish` | Send to Claude, publish to GitLab |
 | `<leader>cn` `cp` `cq` | | Next / previous file, close |
@@ -135,6 +136,16 @@ Key names are the ones in `require("tuicr_review").config`.
 - **Comments on a commit** are stored with tuicr's `commit_id` and drawn only with that commit;
   range comments only with the range. `;t` lists both and jumps between views. They go to
   GitLab against that commit's diff.
+- **Comment text:** markdown, as far as review comments use it. Fenced code blocks are
+  highlighted with treesitter (an untagged block or a GitLab ```` ```suggestion ```` takes the
+  file's language) and never wrapped; `code`, **bold**, *italic*, links, lists and quotes are
+  styled. Images cannot be drawn inside virtual lines (nor in a terminal without an image
+  protocol), so they show as `🖼 alt` and `;o` opens them. You show as `@username (you)` once
+  your GitLab username is known (MR reviews), agents by name, and every other author in a
+  colour of their own.
+- **Speed:** GitLab threads, drafts and reactions load in the background, in parallel, after
+  the diff is on screen; the MR head is fetched while its details load; the project is
+  addressed by its path, not glab's `:id` (a lookup per call).
 - **Threads:** every `c` starts a thread, so a line can carry several. `a` replies inside the
   thread at the cursor (a picker when the line has more than one); tuicr's comments have no
   parent, so which thread a reply belongs to is kept beside the session in
@@ -172,5 +183,5 @@ Run it after upgrading tuicr or Neovim.
   checkout cannot be reviewed that way (its commits can, one at a time).
 - The prompt `tuicr-popup` builds gives line numbers without saying which commit a
   commit-view comment was made on.
-- GitLab calls are synchronous (a short pause when opening an MR or publishing), and only
-  the first 100 discussions load.
+- Opening an MR and publishing still wait for GitLab (about a second); only the first 100
+  discussions and MRs load.
