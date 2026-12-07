@@ -1,0 +1,186 @@
+-- Threads: local tuicr comments grouped by where they sit (a reply is a comment at the same
+-- anchor, which is also how agents answer), plus GitLab discussions and drafts. Drawn as
+-- blocks of virtual lines under the code they are about.
+local M = {}
+
+local function is_agent(author)
+	author = author or "user"
+	return author:find("^agent") ~= nil or author:lower():find("claude") ~= nil
+end
+M.is_agent = is_agent
+
+-- "2026-12-07T20:04:12.48+00:00" (tuicr) or "...Z" (GitLab), both UTC, as "5m ago".
+function M.ago(iso, now)
+	local y, mo, d, h, mi, s = (iso or ""):match("^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
+	if not y then
+		return nil
+	end
+	local as_local = os.time({ year = y, month = mo, day = d, hour = h, min = mi, sec = s, isdst = false })
+	local offset = os.time() - os.time(os.date("!*t"))
+	local diff = (now or os.time()) - (as_local + offset)
+	if diff < 60 then
+		return "just now"
+	elseif diff < 3600 then
+		return ("%dm ago"):format(diff / 60)
+	elseif diff < 86400 then
+		return ("%dh ago"):format(diff / 3600)
+	end
+	return ("%dd ago"):format(diff / 86400)
+end
+
+function M.wrap(text, width)
+	local out = {}
+	for _, para in ipairs(vim.split(text or "", "\n", { plain = true })) do
+		local line = ""
+		for word in para:gmatch("%S+") do
+			if line ~= "" and vim.fn.strdisplaywidth(line .. " " .. word) > width then
+				table.insert(out, line)
+				line = word
+			else
+				line = line == "" and word or (line .. " " .. word)
+			end
+		end
+		table.insert(out, (para:match("^%s+") or "") .. line)
+	end
+	return out
+end
+
+local function anchor_key(c)
+	return table.concat({ c.commit or "", c.path or "", c.start_line and (c.side or "new") or "", c.start_line or "", c.end_line or "" }, "|")
+end
+
+-- ctx: { comments, remote, delivered = {id}, posted = {id = {published}}, mr }
+function M.build(ctx)
+	local list, by = {}, {}
+	for _, c in ipairs(ctx.comments) do
+		local key = anchor_key(c)
+		local t = by[key]
+		if not t then
+			t = {
+				key = key,
+				path = c.path,
+				side = c.start_line and (c.side or "new") or nil,
+				start_line = c.start_line,
+				end_line = c.end_line or c.start_line,
+				commit = c.commit,
+				notes = {},
+			}
+			by[key] = t
+			table.insert(list, t)
+		end
+		local note = { id = c.id, body = c.content, time = c.created_at, tags = {} }
+		if is_agent(c.author) then
+			note.kind, note.author = "agent", (c.author or ""):gsub("^agent:%s*", "")
+			table.insert(note.tags, "ai-generated")
+		else
+			note.kind, note.mine = "user", true
+			note.author = (c.author == nil or c.author == "user") and "you" or c.author
+			local posted = ctx.posted[c.id]
+			if ctx.delivered[c.id] then
+				table.insert(note.tags, "sent")
+			end
+			if posted then
+				table.insert(note.tags, posted.published and "gitlab" or "gitlab draft")
+				note.published = posted.published
+			elseif ctx.mr then
+				table.insert(note.tags, "draft")
+			end
+			note.done = ctx.delivered[c.id] and (posted and posted.published or not ctx.mr)
+		end
+		table.insert(t.notes, note)
+	end
+	vim.list_extend(list, ctx.remote)
+	return list
+end
+
+-- Virtual lines for one thread. Resolved threads start folded.
+function M.lines(t, width, folded)
+	local first = t.notes[1]
+	local badges = {}
+	if t.draft then
+		table.insert(badges, "gitlab draft")
+	end
+	if t.resolved then
+		table.insert(badges, "resolved")
+	end
+	if t.outdated then
+		table.insert(badges, "outdated")
+	end
+	local function hl(n)
+		if n.kind == "agent" then
+			return "ReviewAgent"
+		elseif n.kind == "remote" then
+			return "ReviewRemote"
+		end
+		return n.done and "ReviewSent" or "ReviewComment"
+	end
+	if folded then
+		local text = (first.body or ""):gsub("%s+", " ")
+		if vim.fn.strdisplaywidth(text) > width - 20 then
+			text = vim.fn.strcharpart(text, 0, math.max(10, width - 21)) .. "…"
+		end
+		local more = #t.notes > 1 and (" · %d repl%s"):format(#t.notes - 1, #t.notes == 2 and "y" or "ies") or ""
+		local badge = #badges > 0 and (" · " .. table.concat(badges, " · ")) or ""
+		return { { { "  ▸ ", "ReviewBorder" }, { first.author, hl(first) }, { ": " .. text, "ReviewMeta" }, { more .. badge, "ReviewBadge" } } }
+	end
+	local out = {}
+	for i, n in ipairs(t.notes) do
+		local meta = {}
+		local ago = M.ago(n.time)
+		if ago then
+			table.insert(meta, ago)
+		end
+		vim.list_extend(meta, n.tags or {})
+		if i == 1 then
+			vim.list_extend(meta, badges)
+		end
+		local lead = i == 1 and "  ┌─ " or "  │  ↳ "
+		table.insert(out, {
+			{ lead, "ReviewBorder" },
+			{ n.author or "?", hl(n) },
+			{ #meta > 0 and (" · " .. table.concat(meta, " · ")) or "", "ReviewMeta" },
+		})
+		local indent = i == 1 and "" or "   "
+		for _, l in ipairs(M.wrap(n.body, width - 6 - #indent)) do
+			table.insert(out, { { "  │ ", "ReviewBorder" }, { indent .. l, hl(n) } })
+		end
+	end
+	table.insert(out, { { "  └─", "ReviewBorder" } })
+	return out
+end
+
+-- One line, for lists.
+function M.summary(t)
+	local first = t.notes[1]
+	local where = "review"
+	if t.path then
+		where = t.path
+		if t.start_line then
+			where = where .. ":" .. (t.start_line == t.end_line and t.start_line or (t.start_line .. "-" .. t.end_line))
+			if t.side == "old" then
+				where = where .. " (old)"
+			end
+		end
+	end
+	if t.commit then
+		where = where .. " @" .. t.commit:sub(1, 8)
+	end
+	local flags = {}
+	if #t.notes > 1 then
+		table.insert(flags, (#t.notes - 1) .. "↳")
+	end
+	if t.resolved then
+		table.insert(flags, "resolved")
+	end
+	if t.draft then
+		table.insert(flags, "draft")
+	end
+	return ("%s  %s: %s%s"):format(
+		where,
+		first.author or "?",
+		((first.body or ""):gsub("%s+", " ")),
+		#flags > 0 and ("  [" .. table.concat(flags, ", ") .. "]") or ""
+	)
+end
+
+return M

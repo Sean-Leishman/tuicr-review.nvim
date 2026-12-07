@@ -1,0 +1,239 @@
+-- Driven by smoke.sh. Checks what a user would see: windows, panel text, virtual lines,
+-- the session file tuicr reads, and the requests sent to (fake) GitLab.
+local function run()
+local review = require("tuicr_review")
+review.setup()
+local ns = vim.api.nvim_get_namespaces().tuicr_review
+local repo = vim.fn.getcwd()
+local failures = 0
+
+local function say(line)
+	io.stdout:write(line .. "\n")
+end
+
+local function check(ok, what)
+	if not ok then
+		failures = failures + 1
+	end
+	say((ok and "ok   " or "FAIL ") .. what)
+end
+
+local function wait(cond, what)
+	check(vim.wait(5000, cond, 50), what)
+end
+
+local function wins()
+	local list = vim.api.nvim_tabpage_list_wins(0)
+	list = vim.tbl_filter(function(w)
+		return vim.api.nvim_win_get_config(w).relative == ""
+	end, list)
+	table.sort(list, function(a, b)
+		return vim.api.nvim_win_get_position(a)[2] < vim.api.nvim_win_get_position(b)[2]
+	end)
+	return { panel = list[1], old = list[2], new = list[3] }
+end
+
+local function panel_text()
+	return table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(wins().panel), 0, -1, false), "\n")
+end
+
+local function virt_rows(buf)
+	local n = 0
+	for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })) do
+		n = n + #(m[4].virt_lines or {})
+	end
+	return n
+end
+
+local function virt_text(buf)
+	local out = {}
+	for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })) do
+		for _, l in ipairs(m[4].virt_lines or {}) do
+			local s = ""
+			for _, ch in ipairs(l) do
+				s = s .. ch[1]
+			end
+			table.insert(out, s)
+		end
+	end
+	return table.concat(out, "\n")
+end
+
+local function session_file()
+	local dir = vim.fn.stdpath("data") .. "/review/sessions"
+	return vim.tbl_filter(function(p)
+		return not p:find("%.gitlab%.json$")
+	end, vim.fn.glob(dir .. "/*.json", false, true))[1]
+end
+
+local function session_json()
+	local f = io.open(session_file())
+	local s = vim.json.decode(f:read("*a"), { luanil = { object = true, array = true } })
+	f:close()
+	return s
+end
+
+-- Type a comment into the comment box that the last action opened.
+local function type_comment(text)
+	vim.api.nvim_buf_set_lines(0, 0, -1, false, { text })
+	vim.cmd("stopinsert")
+	vim.cmd("write")
+end
+
+local function tuicr(args)
+	local r = vim.system(vim.list_extend({ "tuicr", "review" }, args), { text = true }):wait()
+	return r.code == 0, r.stdout .. r.stderr
+end
+
+-- Rows the windows take from the top down to the end of the file, virtual lines included.
+local function height(win)
+	local buf = vim.api.nvim_win_get_buf(win)
+	return vim.api.nvim_win_text_height(win, { start_row = 0, end_row = vim.api.nvim_buf_line_count(buf) - 1 }).all
+end
+
+------------------------------------------------------------------------------ open
+
+vim.cmd("Review main")
+local w = wins()
+check(w.panel and w.old and w.new, "review opens three windows")
+check(panel_text():find("Commits 2", 1, true) ~= nil, "panel lists the two commits")
+check(panel_text():find("Files 0/2 reviewed", 1, true) ~= nil, "panel lists the files")
+local width_old, width_new = vim.api.nvim_win_get_width(w.old), vim.api.nvim_win_get_width(w.new)
+check(math.abs(width_old - width_new) <= 1 and vim.api.nvim_win_get_width(w.panel) == 30, "even columns, 30-wide panel")
+for _, win in ipairs({ w.old, w.new }) do
+	vim.wo[win].foldenable = false
+end
+
+------------------------------------------------------------------------------ read-only, keys
+
+vim.api.nvim_set_current_win(w.new)
+local fbuf = vim.api.nvim_win_get_buf(w.new)
+check(vim.api.nvim_buf_get_name(fbuf) == repo .. "/f.lua", "new side is the real file")
+check(vim.bo[fbuf].modifiable == false, "new side is read-only in the review window")
+check(vim.fn.maparg("c", "n", false, true).buffer == 1, "c is a review key there")
+vim.cmd("tabnew " .. repo .. "/f.lua")
+check(vim.bo[fbuf].modifiable == true, "same file is editable in another tab")
+check(vim.fn.maparg("c", "n", false, true).buffer ~= 1, "and c is plain c there")
+vim.cmd("tabclose")
+vim.api.nvim_set_current_win(w.new)
+
+------------------------------------------------------------------------------ comment, agent reply, alignment
+
+vim.api.nvim_win_set_cursor(w.new, { 5, 0 })
+vim.api.nvim_feedkeys("c", "x", false)
+type_comment("why 50?")
+wait(function()
+	return virt_text(fbuf):find("why 50?", 1, true) ~= nil
+end, "c comments on the line, shown under it")
+local path = session_file()
+local ok, out = tuicr({ "add", "--session", path, "--target-file", "f.lua", "--line", "5", "--username", "agent: Claude", "--", "Fixed." })
+check(ok, "agent reply through tuicr: " .. (ok and "" or out))
+wait(function()
+	local text = virt_text(fbuf)
+	return text:find("Claude", 1, true) and text:find("ai-generated", 1, true)
+end, "agent reply appears in the thread, marked ai-generated")
+check(height(w.old) == height(w.new), ("both sides the same height (%d / %d)"):format(height(w.old), height(w.new)))
+check(virt_text(vim.api.nvim_win_get_buf(w.old)):find("@@ -5,1 +5,1 @@", 1, true) ~= nil, "hunk headers on the old side")
+
+------------------------------------------------------------------------------ reviewed, files, delete
+
+vim.api.nvim_feedkeys("r", "x", false)
+wait(function()
+	return session_json().files["f.lua"].reviewed == true and panel_text():find("Files 1/2 reviewed", 1, true)
+end, "r marks the file reviewed in the session and the panel")
+vim.api.nvim_feedkeys("}", "x", false)
+check(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(wins().new)) == repo .. "/g.lua", "} goes to the next file")
+vim.api.nvim_feedkeys("{", "x", false)
+vim.api.nvim_set_current_win(wins().new)
+vim.api.nvim_win_set_cursor(0, { 5, 0 })
+vim.api.nvim_feedkeys("dd", "x", false)
+wait(function()
+	return not virt_text(fbuf):find("why 50?", 1, true)
+end, "dd deletes your comment, not the agent's")
+check(virt_text(fbuf):find("Fixed.", 1, true) ~= nil, "agent reply stays")
+
+------------------------------------------------------------------------------ one commit
+
+vim.api.nvim_feedkeys(")", "x", false)
+w = wins()
+local cbuf = vim.api.nvim_win_get_buf(w.new)
+local wt = vim.api.nvim_buf_get_name(cbuf)
+check(wt:find("/review/worktrees/", 1, true) ~= nil and wt:find("/f.lua$") ~= nil, ") shows the first commit from a worktree")
+check(vim.api.nvim_buf_get_lines(cbuf, 16, 17, false)[1] == "local x15 = 15", "the commit's content, not the working tree's")
+check(vim.wo[w.new].winbar:find("commit", 1, true) ~= nil, "winbar names the commit")
+check(not virt_text(cbuf):find("Fixed.", 1, true), "range comments stay with the range view")
+vim.api.nvim_set_current_win(w.new)
+vim.api.nvim_win_set_cursor(0, { 12, 0 })
+vim.api.nvim_feedkeys("c", "x", false)
+type_comment("y on its own commit")
+wait(function()
+	for _, f in pairs(session_json().files) do
+		for _, list in pairs(f.line_comments) do
+			for _, c in ipairs(list) do
+				if c.content == "y on its own commit" and c.commit_id then
+					return true
+				end
+			end
+		end
+	end
+end, "a comment on one commit records commit_id")
+vim.api.nvim_feedkeys("(", "x", false)
+check(not virt_text(vim.api.nvim_win_get_buf(wins().new)):find("own commit", 1, true), "and is not drawn in the range view")
+
+------------------------------------------------------------------------------ GitLab: MR, replies, resolve, publish
+
+review.close()
+check(#vim.api.nvim_list_tabpages() == 1 and vim.bo[fbuf].modifiable, "close restores the file")
+check(vim.fn.isdirectory((wt:gsub("/f.lua$", ""))) == 0, "close removes the worktree")
+vim.cmd("Review !7")
+w = wins()
+fbuf = vim.api.nvim_win_get_buf(w.new)
+wait(function()
+	return virt_text(fbuf):find("Why 5?", 1, true) ~= nil
+end, "GitLab thread drawn on its line")
+check(panel_text():find("Looks good overall", 1, true) ~= nil, "general GitLab thread listed in the panel")
+vim.api.nvim_set_current_win(w.new)
+vim.api.nvim_win_set_cursor(0, { 6, 0 })
+vim.api.nvim_feedkeys("a", "x", false)
+type_comment("Because.")
+local log = function()
+	return table.concat(vim.fn.readfile(vim.env.GLAB_LOG), "\n")
+end
+wait(function()
+	return log():find("POST projects/1/merge_requests/7/discussions/d1/notes", 1, true) ~= nil
+end, "a replies to the GitLab thread")
+vim.api.nvim_feedkeys("x", "x", false)
+wait(function()
+	return log():find('PUT projects/1/merge_requests/7/discussions/d1 {"resolved":true}', 1, true) ~= nil
+end, "x resolves it")
+vim.api.nvim_win_set_cursor(0, { 3, 0 })
+vim.api.nvim_feedkeys("c", "x", false)
+type_comment("x3 too")
+wait(function()
+	return virt_text(fbuf):find("x3 too", 1, true) ~= nil
+end, "comment on the MR")
+vim.fn.confirm = function()
+	return 1
+end
+vim.fn.writefile({ "dirty" }, repo .. "/g.lua")
+review.publish()
+check(not log():find("draft_notes ", 1, true), "publish refuses with uncommitted changes")
+vim.system({ "git", "-C", repo, "checkout", "g.lua" }):wait()
+review.publish()
+check(log():find('"new_line":3', 1, true) and log():find("bulk_publish", 1, true), "publish posts a draft at the line and publishes")
+local commit_b = vim.trim(vim.system({ "git", "-C", repo, "rev-parse", "HEAD~1" }):wait().stdout)
+check(log():find('"head_sha":"' .. commit_b .. '"', 1, true) ~= nil, "a comment made on one commit goes up against that commit")
+local posts = select(2, log():gsub("POST projects/1/merge_requests/7/draft_notes {", ""))
+review.publish()
+check(select(2, log():gsub("POST projects/1/merge_requests/7/draft_notes {", "")) == posts, "publishing again posts nothing twice")
+
+review.close()
+say(failures == 0 and "all passed" or (failures .. " failed"))
+return failures
+end
+
+local ok, failures = xpcall(run, debug.traceback)
+if not ok then
+	io.stdout:write("ERROR " .. failures .. "\n")
+end
+vim.cmd((ok and failures == 0) and "qa!" or "cq!")

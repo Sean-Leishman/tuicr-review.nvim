@@ -2,84 +2,158 @@
 
 Code review in Neovim for agent-written diffs and GitLab merge requests.
 
-- **Real buffers:** the new side of every diff is the checked-out file, so treesitter, LSP,
+- **Real buffers:** the new side of every diff is a real file, so treesitter, LSP,
   go-to-definition, references and hover all work while you review.
+- **tuicr's keys:** inside the review the diff windows are read-only and take tuicr's single
+  keys (`c` comments, `}` next file, `m` next comment, ...). The file stays editable everywhere else.
 - **Notes to Claude:** comments are stored in a [tuicr](https://github.com/agavra/tuicr)
   session. `tuicr-popup` turns them into a prompt, the agent replies with
-  `tuicr review add`, and the replies appear under your comments within a second.
+  `tuicr review add`, and the replies appear in the thread within a second.
 - **Notes to GitLab:** the same comments go to the MR as draft notes (the drafts gitlab.nvim
-  and the web UI show) and are published as one review.
-- **jj:** revsets work in colocated repos (`master@origin`, `trunk()`, change ids), and an MR
-  is checked out with `jj new`.
+  and the web UI show) and are published as one review. Reply to and resolve GitLab threads in place.
+- **One commit at a time:** step through the commits of the range, each with LSP.
+- **jj:** revsets work in colocated repos (`master@origin`, `trunk()`, change ids), commits are
+  listed by change id, and an MR is checked out with `jj new`.
 
 ## Layout
 
 ```
- files          │ old (base, read-only)     │ new (working tree: LSP)
- > M lua/a.lua [2] │  ...                      │  ...
-   A lua/b.lua     │                           │  ▎ you (draft): why?
-                   │                           │  ▎ Claude: fixed in 3f2a
+ files                  │ old 77ac6a77:f.lua      │ new f.lua      [1/2] · 1 thread · all 2 commits
+ Review main            │      4 local x4 = 4     │      4 local x4 = 4
+                        │        @@ -5,1 +5,1 @@  │        @@ -5,1 +5,1 @@
+ Commits 2  ( )         │      5 local x5 = 5     │  ▎   5 local x5 = 50
+ ● all commits          │                         │          ┌─ you · just now
+   dab703ae B: change x5│                         │          │ This changes the default; is 50 right?
+   df28fecb C: add g    │                         │          │  ↳ Claude · just now · ai-generated
+                        │                         │          │    Yes: it matches g.lua.
+ Files 0/2 reviewed     │                         │          └─
+ ▸M   f.lua 1           │      6 local x6 = 6     │      6 local x6 = 6
+  A   g.lua             │        ╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱ │     11 local y1 = 1
 ```
 
-## Commands and keys
+Old and new scroll together and stay row-aligned: diff filler covers added and removed lines,
+and every comment thread gets matching blank rows on the other side. Colours follow tuicr's
+(green added, red removed, stronger for the changed characters), blended into your colorscheme.
+
+## Keys
+
+Inside the review's windows (buffer-local, gone when you leave them). `?` shows them.
+
+| Key | | tuicr |
+|---|---|---|
+| `c` | Comment on the line, or the visual selection. The side is the window you are in | `c` |
+| `C` | Comment on the file | `C` |
+| `;c` | Comment on the whole review | `;c` |
+| `a` | Reply to the thread at the cursor (a local thread, or a GitLab one) | |
+| `dd` | Delete your comment at the cursor (a picker when there are several) | `dd` |
+| `x` | Resolve / reopen the GitLab thread at the cursor | |
+| `za` | Fold / unfold the thread (resolved threads start folded) | |
+| `m` / `M` | Next / previous comment, on into the next file | `m` / `M` |
+| `}` / `{` | Next / previous file | `}` / `{` |
+| `)` / `(` | Next / previous commit; past the last comes the whole range | `)` / `(` |
+| `r` | Toggle the file reviewed (stored in the tuicr session) | `r` |
+| `;t` | Every thread in one list, general ones too: `<CR>` go, `a` reply, `x` resolve, `dd` delete | |
+| `R` | Reload comments and GitLab threads | (`:e`) |
+| `<Tab>` / `<S-Tab>` | Next / previous pane: panel, old, new | `<Tab>` |
+| `;S` | Send unsent comments to Claude | |
+| `;P` | Publish your comments to the GitLab MR | (`:submit`) |
+| `q` | Close the review | (`:q`) |
+| `?` | Key help | `?` |
+
+Hunks are vim's own `]c` / `[c`, and `<C-w>h` / `<C-w>l` move between panes too. Vim motions,
+search and every LSP key (`gd`, `gr`, `K`, ...) work as usual. Keys that would edit are blocked
+in the review windows; open the file in another tab to change it. In the panel, `<CR>` opens
+the file, commit or general thread under the cursor.
+
+Outside a review, these global maps open one or act on the open one:
 
 | Key | Command | |
 |---|---|---|
 | `<leader>co` | `:Review [rev]` | Review the working tree against HEAD (or HEAD~1 when clean), or against the merge base with `rev` |
 | `<leader>cm` | `:ReviewMR [iid]` | Pick or check out a GitLab MR and review it against its own base; also `:Review !iid` |
-| `<leader>cc` | `:ReviewComment` | Comment on the line, or a visual range. The side is the window you are in |
-| `<leader>cf` | `:ReviewFile` | Comment on the whole file |
-| `<leader>cg` | `:ReviewNote` | Comment on the whole review |
-| `<leader>cd` | `:ReviewDelete` | Delete one of your comments on this line |
-| `<leader>cs` | `:ReviewSend` | Send unsent comments to Claude (paste into its tmux pane, or copy) |
-| `<leader>cP` | `:ReviewPublish` | Post unposted comments to the MR as drafts and publish them as one review |
-| `<leader>cn` / `cp` | | Next / previous file |
-| `<leader>cq` | `:ReviewClose` | Close the review |
+| `<leader>cc` `cf` `cg` `cd` | `:ReviewComment` `:ReviewFile` `:ReviewNote` `:ReviewDelete` | Comment on line / file / review, delete |
+| `<leader>cs` `cP` | `:ReviewSend` `:ReviewPublish` | Send to Claude, publish to GitLab |
+| `<leader>cn` `cp` `cq` | | Next / previous file, close |
+| | `:ReviewThreads` `:ReviewRefresh` `:ReviewClose` | |
 
-In the file panel: `<CR>` opens a file, `R` reloads comments and MR threads, `q` closes.
 The comment box submits with `:w` or `<C-s>`; `q` cancels.
 
-## Requirements
-
-- Neovim 0.10+, git, `jq`
-- [tuicr](https://crates.io/crates/tuicr) (`cargo install tuicr`): its session format and CLI store the comments
-- For Claude delivery: `tuicr-popup` from [dotfiles](https://github.com/Sean-Leishman/dotfiles)
-  (`bin/.local/scripts`). `TUICR_UI=nvim tuicr-popup [base|!iid]` opens this review in a tmux
-  window and sends the comments when nvim exits; the `/tuicr` Claude Code mod uses it.
-- For GitLab: [`glab`](https://gitlab.com/gitlab-org/cli), authenticated (`glab auth login`)
-- Optional: jj (colocated repos), tmux
-
-## Install (lazy.nvim)
+## Setup
 
 ```lua
 {
   "Sean-Leishman/tuicr-review.nvim",
   lazy = false, -- `nvim +Review` from tuicr-popup needs the commands at startup
   config = function()
-    require("tuicr_review").setup()
+    require("tuicr_review").setup({
+      keys = { resolve = "X" },   -- change a review key; false turns one off
+      leader = { send = false },  -- change or drop a global map; `leader = false` drops them all
+    })
   end,
 }
 ```
 
+Key names are the ones in `require("tuicr_review").config`.
+
+## Requirements
+
+- Neovim 0.10+ (0.12 for character-level highlights inside changed lines), git, `jq`
+- [tuicr](https://crates.io/crates/tuicr) **0.30** (`cargo install tuicr --version 0.30.0`): its
+  session format and CLI store the comments. Session paths work from 0.28; 0.30 is the tested
+  release, and `:Review` refuses any other version with a message saying so (raise
+  `supported` in `session.lua` after running `test/smoke.sh` against a new one).
+- For Claude delivery: `tuicr-popup` from [dotfiles](https://github.com/Sean-Leishman/dotfiles)
+  (`bin/.local/scripts`). `:ReviewSend` runs `tuicr-popup --deliver <session>`, which builds the
+  prompt, so without it sending does nothing. `TUICR_UI=nvim tuicr-popup [base|!iid]` opens this
+  review in a tmux window and sends the comments when nvim exits; the `/tuicr` Claude Code mod uses it.
+- For GitLab: [`glab`](https://gitlab.com/gitlab-org/cli), authenticated (`glab auth login`)
+- Optional: jj (colocated repos), tmux
+
 ## How it works
 
 - **Sessions:** one per repo and base commit, under `stdpath("data")/review/sessions/`. They
-  are tuicr session files (format 1.3) addressed by path, so `tuicr review add/comments
-  --session <path>` works on them. The tuicr TUI does not list them.
+  are tuicr session files (format 1.3) the plugin writes itself (tuicr has no command that
+  creates one) and always addresses by path, so `tuicr review add/comments --session <path>`
+  works on them. They live outside tuicr's own store, so the tuicr TUI's session list does not
+  show them: a review started in nvim stays in nvim. Reviewed marks are the session's own
+  `reviewed` field; deleting the last comment keeps the file.
+- **Commits:** the range's commits come from `git log base..HEAD` (with jj change ids). Picking
+  one shows exactly its diff, and its new side comes from a detached `git worktree` at that
+  commit under `stdpath("cache")/review/worktrees/`: real files, so LSP attaches. A plain
+  `git show` buffer would be instant but has no LSP, and checking the commit out in your own
+  tree would touch your work. There is one worktree per repo, moved from commit to commit, so
+  the language server starts once (a large project pays one extra index). Closing the review
+  removes it.
+- **Comments on a commit** are stored with tuicr's `commit_id` and drawn only with that commit;
+  range comments only with the range. `;t` lists both and jumps between views. They go to
+  GitLab against that commit's diff.
+- **Threads:** a reply is a comment at the same anchor (what agents do already), so a thread
+  is every comment on one spot, oldest first. Agent comments are marked `ai-generated`.
 - **MR checkout:** fetches `refs/merge-requests/N/head` (so MRs from forks work) and the target
   branch. Git switches to a local branch named like the source branch, never moving an
-  existing one; jj runs `jj new <head>`.
+  existing one. jj runs `jj new <head>`; jj imports the fetched refs itself.
 - **Positions:** built like gitlab.nvim's: added lines get `new_line`, removed lines
   `old_line`, unchanged lines both; ranges get a `line_range` with `sha1(path)_old_new` line
   codes. A line GitLab refuses is posted as a note quoting `file:line`.
 - **Safety:** publishing refuses when the checkout is not the MR head or has uncommitted
   changes. Agent replies are never posted, and nothing is posted twice
-  (`<session>.gitlab.json` records what went up).
+  (`<session>.gitlab.json` records what went up). Replies and resolving act on GitLab at once;
+  new comments go through drafts.
+
+## Testing
+
+`test/smoke.sh` builds a scratch repo with two commits and drives a review headlessly. tuicr
+stores the comments and `test/fake-glab` stands in for GitLab. It covers comments, agent
+replies, alignment, reviewed marks, deletion, the commit view, replies, resolve and publish.
+Run it after upgrading tuicr or Neovim.
 
 ## Limitations
 
-- Comments are anchored by line number and do not move when you edit the file afterwards.
-- The new side is always the working tree; a range that does not end at your checkout cannot
-  be reviewed.
-- GitLab calls are synchronous (a short pause when opening an MR or publishing), and only
-  the first 100 discussions load.
+- Comments are anchored by line number and do not move when the file changes afterwards.
+- In the range view the new side is the working tree; a range that does not end at your
+  checkout cannot be reviewed that way (its commits can, one at a time).
+- The prompt `tuicr-popup` builds gives line numbers without saying which commit a
+  commit-view comment was made on.
+- GitLab calls are synchronous (a short pause when opening an MR or publishing), only the
+  first 100 discussions load, and the GitLab side is tested against `test/fake-glab`, not yet
+  against a real server.

@@ -24,6 +24,24 @@ function M.path(root, base)
 	return dir .. "/" .. vim.fn.sha256(root .. "\0" .. base):sub(1, 16) .. ".json"
 end
 
+-- Session paths work from tuicr 0.28; 0.30 is the release this is tested against.
+M.supported = { "0.30" }
+
+-- nil when the installed tuicr is a tested release, else why not.
+function M.check_version()
+	local r = vim.system({ tuicr(), "--version" }, { text = true }):wait()
+	local version = r.code == 0 and (r.stdout or ""):match("(%d+%.%d+)%.%d+") or nil
+	if not version then
+		return "tuicr not found (cargo install tuicr --version 0.30.0)"
+	end
+	if not vim.tbl_contains(M.supported, version) then
+		return ("tuicr %s is untested with this plugin (supported: %s); install one with cargo install tuicr --version 0.30.0"):format(
+			version,
+			table.concat(M.supported, ", ")
+		)
+	end
+end
+
 local function write_atomic(path, text)
 	local tmp = path .. ".tmp"
 	local f = assert(io.open(tmp, "w"))
@@ -79,6 +97,61 @@ function M.ensure(path, root, base, files)
 	end
 	write_atomic(path, r.stdout)
 	return true
+end
+
+-- Run a jq filter over the session file and write the result back.
+local function jq(path, filter, args)
+	local cmd = { "jq" }
+	for k, v in pairs(args or {}) do
+		vim.list_extend(cmd, { "--arg", k, v })
+	end
+	vim.list_extend(cmd, { filter, path })
+	local r = vim.system(cmd, { text = true }):wait()
+	if r.code ~= 0 then
+		return nil, "jq: " .. vim.trim(r.stderr)
+	end
+	write_atomic(path, r.stdout)
+	return true
+end
+
+-- What `tuicr review comments` leaves out: reviewed marks per file and each comment's commit.
+function M.meta(path)
+	local meta = { reviewed = {}, commit = {} }
+	local f = io.open(path)
+	if not f then
+		return meta
+	end
+	local ok, s = pcall(vim.json.decode, f:read("*a"), { luanil = { object = true, array = true } })
+	f:close()
+	if not ok then
+		return meta
+	end
+	for name, file in pairs(s.files or {}) do
+		meta.reviewed[name] = file.reviewed == true
+		local all = vim.list_slice(file.file_comments or {})
+		for _, list in pairs(file.line_comments or {}) do
+			vim.list_extend(all, list)
+		end
+		for _, c in ipairs(all) do
+			meta.commit[c.id] = c.commit_id
+		end
+	end
+	return meta
+end
+
+function M.set_reviewed(path, file, reviewed)
+	return jq(path, ".files[$f].reviewed = ($r == \"true\")", { f = file, r = tostring(reviewed) })
+end
+
+-- tuicr's CLI cannot set commit_id, which tuicr itself uses to show a comment only with the
+-- commit it was written on.
+function M.set_commit(path, id, sha)
+	return jq(
+		path,
+		"(.files[].line_comments[]?[] | select(.id == $id) | .commit_id) = $sha"
+			.. " | (.files[].file_comments[]? | select(.id == $id) | .commit_id) = $sha",
+		{ id = id, sha = sha }
+	)
 end
 
 local function call(args, cb)

@@ -1,0 +1,81 @@
+# tuicr review plugin TODO
+
+Ordered roughly by what unblocks the rest. Tick items off in the commit that does them.
+Written 2026-12-07 against another checkout (tuicr 0.28 store model); notes say where this
+copy (tuicr 0.30, sessions by path) differs.
+
+## 1. Read-only review buffers, tuicr-style keys
+
+- [x] Both diff buffers non-editable: `nomodifiable` plus blocked insert/change/replace/paste
+  keys, only while you are in a review window (WinEnter/WinLeave), so the real file stays
+  editable elsewhere. Motions, search, folds and LSP stay.
+- [x] tuicr's keymap captured from tuicr 0.30's `src/input/keybindings.rs` and help popup (the
+  dotfiles `tuicr/config.toml` only sets the theme): `c` line, `C` file, `;c` review comment,
+  `dd` delete, `r` reviewed, `m`/`M` comments, `}`/`{` files, `)`/`(` commits, `Tab` focus, `?` help.
+- [x] Single-key comment `c` (normal and visual), and the other keys above.
+- [x] Buffer-local maps only, set when you enter a review window and removed when you leave;
+  a buffer's own earlier maps are put back.
+- [x] `<leader>` maps kept as an opt-out alias set (`setup({ leader = false })`); every key is
+  configurable (`setup({ keys = { ... } })`).
+- [x] `<C-w>h/l` documented; `<Tab>`/`<S-Tab>` cycle panel, old, new.
+
+## 2. Layout and look
+
+- [x] Even columns, 30-column panel, re-applied on VimResized.
+- [x] Scroll-bound, row-aligned sides: diff filler for hunks, plus matching blank rows for every
+  comment thread (nvim's diff mode does not count virtual lines).
+- [x] tuicr colours: added/removed backgrounds, stronger intra-line, `@@` hunk headers on both
+  sides, line numbers, signs on commented lines.
+- [x] Winbar per pane: side, path, `[i/N]`, reviewed, thread count, commit/MR/range label.
+- [x] File panel: coloured status letter, reviewed ✓, thread count, current-file marker.
+- [x] Panel without numbers/signs; the diff windows' options and `diffopt` are restored on close.
+
+## 3. Review one commit at a time
+
+- [x] Commit list in the panel for base..HEAD (`:Review`) and the MR's commits (`:ReviewMR`);
+  `)`/`(` step, `<CR>` picks.
+- [x] Decided: the new side of a commit is a detached git worktree at that commit (real files,
+  LSP attaches; one worktree per repo, moved between commits so the server is reused).
+  `git show` scratch buffers have no LSP; checking out in your own tree touches your work.
+- [x] The whole range stays available ("all commits", and after the last commit); the winbar
+  says which view is on screen.
+- [x] Comments made on a commit carry tuicr's `commit_id` and show with that commit; `;t` lists
+  all of them and jumps across views.
+- [x] jj change ids in the list.
+
+## 4. Replies and comment rendering
+
+- [x] GitLab discussion ids kept.
+- [x] `a` replies to the thread at the cursor; general threads from the panel (`<CR>`) or `;t`.
+- [x] `x` resolves / reopens (PUT .../discussions/<id>).
+- [x] Local replies: a comment at the same anchor, which is how agents reply too.
+- [x] Threads drawn as blocks: author, relative time, badges, wrapped body, indented replies
+  with a connector, user / agent / GitLab highlight groups.
+- [x] `za` folds a thread (resolved ones start folded); `m`/`M` jump between threads.
+- [x] Review-level threads in the panel and in `;t`.
+- [x] Agent comments marked `ai-generated`.
+
+## 5. Verification still owed
+
+- [ ] `:ReviewPublish` end to end on a throwaway MR on a real GitLab. Done against
+  `test/fake-glab` (drafts, bulk publish, no double post); needs `glab` installed and logged in.
+- [x] Publish guard for a dirty tree (smoke test); the HEAD-is-not-MR-head guard was checked
+  with a stubbed API on 2026-12-06.
+- [x] `:ReviewMR` on a colocated jj repo: `jj new <head>` lands on the MR head, and no
+  `jj git import` is needed after the fetch (jj imports on every command).
+- [x] `dd` with several comments opens a picker. tuicr 0.30 keeps the session file, reviewed
+  marks included, when the last comment is deleted (the other copy's store drops it).
+- [x] Large prompts: 2 MB goes through `tmux load-buffer`/`paste-buffer` whole; inside tmux
+  the clipboard provider is tmux, so OSC52 is not involved. Over SSH without tmux, OSC52
+  limits are the terminal's.
+- [x] Headless smoke test: `test/smoke.sh`.
+
+## 6. Housekeeping
+
+- [x] tuicr 0.30 pinned in the README; `:Review` refuses other versions with a clear message.
+- [x] README: the session model (by path, outside tuicr's store), `:ReviewSend`'s dependency
+  on `tuicr-popup --deliver`, and `TUICR_UI=nvim` (it exists in this copy's dotfiles).
+- [x] Sessions do not show in tuicr's own session list here (they are outside its store); a
+  review started in nvim stays in nvim.
+- [x] 2026-12-07, overriding the earlier "do not push" decision: pushed to
+  github.com/Sean-Leishman/tuicr-review.nvim (private) so the other copy can take these changes.
