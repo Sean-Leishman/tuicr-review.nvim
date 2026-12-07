@@ -121,6 +121,7 @@ vim.api.nvim_set_current_win(w.new)
 
 vim.api.nvim_win_set_cursor(w.new, { 5, 0 })
 vim.api.nvim_feedkeys("c", "x", false)
+check(vim.api.nvim_win_get_config(0).relative ~= "" and not vim.wo.cursorline, "the comment box has no cursor-line bar")
 type_comment("why 50?")
 wait(function()
 	return virt_text(fbuf):find("why 50?", 1, true) ~= nil

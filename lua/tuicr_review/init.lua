@@ -144,16 +144,11 @@ local function set_highlights()
 	hl("ReviewReviewed", { fg = green })
 	hl("ReviewCurrent", { link = "CursorLine" })
 	hl("ReviewHeader", { link = "Title" })
-	-- Text colour only: colorschemes often give diagnostics a background, which turns every
-	-- thread line into a dark block.
-	local function fg(name, fallback)
-		return vim.api.nvim_get_hl(0, { name = name, link = false }).fg or fallback
-	end
-	hl("ReviewComment", { fg = fg("DiagnosticWarn", yellow) })
-	hl("ReviewAgent", { fg = fg("DiagnosticInfo", blue) })
-	hl("ReviewRemote", { fg = fg("DiagnosticHint", pink) })
+	hl("ReviewComment", { link = "DiagnosticVirtualTextWarn" })
+	hl("ReviewAgent", { link = "DiagnosticVirtualTextInfo" })
+	hl("ReviewRemote", { link = "DiagnosticVirtualTextHint" })
 	hl("ReviewSent", { link = "Comment" })
-	hl("ReviewSign", { fg = fg("DiagnosticWarn", yellow) })
+	hl("ReviewSign", { link = "DiagnosticWarn" })
 	hl("ReviewBorder", { fg = blend(bg, overlay, 80) })
 	hl("ReviewMeta", { link = "Comment" })
 	hl("ReviewBadge", { link = "Special" })
@@ -1107,6 +1102,7 @@ local function input(title, on_submit)
 		footer_pos = "right",
 	})
 	vim.wo[win].wrap = true
+	vim.wo[win].cursorline = false -- a float inherits the review window's, which reads as a dark bar
 	local function submit()
 		local text = vim.trim(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n"))
 		vim.bo[buf].modified = false
