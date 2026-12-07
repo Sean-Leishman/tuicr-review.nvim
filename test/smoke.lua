@@ -150,14 +150,14 @@ vim.api.nvim_win_set_cursor(w.new, { 5, 0 })
 vim.api.nvim_feedkeys("c", "x", false)
 type_comment("second point on line 5")
 wait(function()
-	return count(virt_text(fbuf), "┌─") == 2
+	return count(virt_text(fbuf), "╰") == 2
 end, "a second c on the line starts its own thread")
 pick = "second point"
 vim.api.nvim_feedkeys("a", "x", false)
 type_comment("reply to the second")
 wait(function()
 	local text = virt_text(fbuf)
-	return count(text, "┌─") == 2 and text:find("second point on line 5.-reply to the second") ~= nil
+	return count(text, "╰") == 2 and text:find("second point on line 5.-reply to the second") ~= nil
 end, "a picks the thread and replies inside it")
 pick = "reply to the second"
 vim.api.nvim_feedkeys("i", "x", false)
@@ -171,12 +171,24 @@ pick = "second point"
 vim.api.nvim_feedkeys("x", "x", false)
 wait(function()
 	local text = virt_text(fbuf)
-	return text:find("▸ you: second point", 1, true) and text:find("resolved", 1, true)
+	return text:find("[you resolved]", 1, true) and text:find("▸ second", 1, true)
 end, "x resolves a local thread, which folds")
 vim.api.nvim_feedkeys("x", "x", false)
 wait(function()
 	return not virt_text(fbuf):find("resolved", 1, true)
 end, "x again reopens it")
+pick = "second point"
+vim.api.nvim_feedkeys("\r", "x", false)
+check(vim.bo.filetype == "reviewthread", "<CR> opens the thread as text")
+vim.api.nvim_feedkeys("m", "x", false)
+vim.api.nvim_feedkeys("i", "x", false)
+check(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n") == "reply, edited", "m moves to the next comment, i edits that one")
+type_comment("reply, edited twice")
+wait(function()
+	return virt_text(fbuf):find("reply, edited twice", 1, true) ~= nil
+end, "the edit shows")
+vim.api.nvim_feedkeys("q", "x", false)
+vim.api.nvim_set_current_win(w.new)
 vim.api.nvim_feedkeys("?", "x", false)
 local help = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
 check(help:find("Navigation", 1, true) and help:find("GitLab", 1, true) and help:find(":ReviewClose", 1, true), "? shows the help in sections")

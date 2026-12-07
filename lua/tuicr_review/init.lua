@@ -8,6 +8,8 @@ local git = require("tuicr_review.git")
 local session = require("tuicr_review.session")
 local gitlab = require("tuicr_review.gitlab")
 local threads = require("tuicr_review.threads")
+local picker = require("tuicr_review.picker")
+local markdown = require("tuicr_review.markdown")
 
 local M = {}
 local ns = vim.api.nvim_create_namespace("tuicr_review")
@@ -42,6 +44,7 @@ M.config = {
 		refresh = "R",
 		focus_next = "<Tab>",
 		focus_prev = "<S-Tab>",
+		thread = "<CR>", -- the thread at the cursor, comment by comment
 		threads = ";t",
 		open_links = ";o", -- images and links in the thread, in the browser
 		send = ";S",
@@ -148,25 +151,22 @@ local function set_highlights()
 	hl("ReviewReviewed", { fg = green })
 	hl("ReviewCurrent", { link = "CursorLine" })
 	hl("ReviewHeader", { link = "Title" })
-	-- Other authors: catppuccin colours on the same background as your comments.
-	local vt_bg = vim.api.nvim_get_hl(0, { name = "DiagnosticVirtualTextWarn", link = false }).bg
-	local palette = { 0xf5c2e7, 0xcba6f7, 0xfab387, 0x94e2d5, 0x89dceb, 0xb4befe, 0xa6e3a1, 0xf2cdcd }
-	for i = 1, threads.AUTHOR_COLOURS do
-		hl("ReviewAuthor" .. i, { fg = palette[i], bg = vt_bg })
+	-- tuicr's author palette (cyan, yellow, magenta, blue, light magenta, light cyan) in
+	-- catppuccin's shades; you in the colour of your own comments.
+	local palette = { 0x89dceb, 0xf9e2af, 0xcba6f7, 0x89b4fa, 0xf5c2e7, 0x94e2d5 }
+	for i, colour in ipairs(palette) do
+		hl("ReviewAuthor" .. i, { fg = colour })
 	end
+	hl("ReviewYou", { fg = vim.api.nvim_get_hl(0, { name = "DiagnosticWarn", link = false }).fg or yellow })
+	hl("ReviewBody", { link = "Normal" })
 	hl("ReviewBold", { bold = true })
 	hl("ReviewItalic", { italic = true })
 	hl("ReviewLink", { underline = true })
-	hl("ReviewInlineCode", { fg = 0xfab387, bg = blend(vt_bg or bg, overlay, 25) })
+	hl("ReviewInlineCode", { fg = 0xfab387, bg = blend(bg, overlay, 25) })
 	hl("ReviewCode", { bg = blend(bg, overlay, 14) })
-	hl("ReviewComment", { link = "DiagnosticVirtualTextWarn" })
-	hl("ReviewAgent", { link = "DiagnosticVirtualTextInfo" })
-	hl("ReviewRemote", { link = "DiagnosticVirtualTextHint" })
 	hl("ReviewSent", { link = "Comment" })
 	hl("ReviewSign", { link = "DiagnosticWarn" })
-	hl("ReviewBorder", { fg = blend(bg, overlay, 80) })
 	hl("ReviewMeta", { link = "Comment" })
-	hl("ReviewBadge", { link = "Special" })
 	-- Float titles sit on the border: give them its background, not the editor's.
 	local function get(name)
 		return vim.api.nvim_get_hl(0, { name = name, link = false })
@@ -469,6 +469,8 @@ end
 
 -- Draw every thread: new-side ones in whatever buffer has that file of the tree under review
 -- loaded (so they follow you through LSP jumps), old-side ones in the base buffer on screen.
+local draw_view -- the thread popup, redrawn with everything else (defined with it below)
+
 local function render()
 	if not S then
 		return
@@ -531,6 +533,7 @@ local function render()
 	end
 	render_panel()
 	set_winbars()
+	draw_view()
 end
 
 ------------------------------------------------------------------------------- data
@@ -1000,7 +1003,7 @@ function M.open_mr(iid)
 		return fail(rerr)
 	end
 	if not iid or iid == "" then
-		return require("tuicr_review.picker").pick_mr(root, function(mr)
+		return picker.pick_mr(root, function(mr)
 			M.open_mr(tostring(mr.iid))
 		end)
 	end
@@ -1436,7 +1439,7 @@ local function pick_thread(list, prompt, cb)
 	elseif #list == 1 then
 		return cb(list[1])
 	end
-	vim.ui.select(list, { prompt = prompt, format_item = threads.summary }, function(t)
+	picker.select(list, { prompt = prompt, format_item = threads.summary }, function(t)
 		if t then
 			cb(t)
 		end
@@ -1466,7 +1469,7 @@ local function delete_from(list)
 	if #notes == 1 then
 		return del(notes[1])
 	end
-	vim.ui.select(notes, {
+	picker.select(notes, {
 		prompt = "Delete comment",
 		format_item = function(n)
 			return ("%s: %s"):format(n.author, (n.body:gsub("\n", " ")))
@@ -1598,7 +1601,7 @@ function M.edit()
 	elseif #items == 1 then
 		return go(items[1])
 	end
-	vim.ui.select(items, {
+	picker.select(items, {
 		prompt = "Edit comment",
 		format_item = function(item)
 			return ("%s: %s"):format(item.note.author, (item.note.body:gsub("\n", " ")))
@@ -1610,11 +1613,11 @@ function M.edit()
 	end)
 end
 
-local function react_to(t)
-	if not t.note_id then
-		return notify("Only threads on GitLab take reactions (publish yours first)")
+local function react_to(note_id)
+	if not note_id then
+		return notify("Only comments on GitLab take reactions (publish yours first)")
 	end
-	vim.ui.select(threads.EMOJI, {
+	picker.select(threads.EMOJI, {
 		prompt = "React",
 		format_item = function(e)
 			return e[2] .. "  " .. e[1]
@@ -1623,7 +1626,7 @@ local function react_to(t)
 		if not e then
 			return
 		end
-		local _, err = gitlab.toggle_award(S.root, S.mr, t.note_id, e[1], S.me)
+		local _, err = gitlab.toggle_award(S.root, S.mr, note_id, e[1], S.me)
 		if err then
 			return notify("GitLab: " .. err, vim.log.levels.ERROR)
 		end
@@ -1633,28 +1636,25 @@ end
 
 function M.react()
 	if need_review() then
-		pick_thread(threads_here(), "React to", react_to)
+		pick_thread(threads_here(), "React to", function(t)
+			react_to(t.note_id)
+		end)
 	end
 end
 
 -- Images and links in the threads at the cursor, opened with the system's opener (the
 -- browser): a terminal cannot draw images inside virtual lines.
-function M.open_links()
-	if not need_review() then
-		return
-	end
+local function open_links(notes)
 	local links = {}
-	for _, t in ipairs(threads_here()) do
-		for _, n in ipairs(t.notes) do
-			vim.list_extend(links, require("tuicr_review.markdown").links(n.body, project_url()))
-		end
+	for _, n in ipairs(notes) do
+		vim.list_extend(links, markdown.links(n.body, project_url()))
 	end
 	if #links == 0 then
 		return notify("No links or images in this thread")
 	elseif #links == 1 then
 		return vim.ui.open(links[1].url)
 	end
-	vim.ui.select(links, {
+	picker.select(links, {
 		prompt = "Open",
 		format_item = function(l)
 			return l.label .. "  " .. l.url
@@ -1664,6 +1664,189 @@ function M.open_links()
 			vim.ui.open(l.url)
 		end
 	end)
+end
+
+function M.open_links()
+	if need_review() then
+		local notes = {}
+		for _, t in ipairs(threads_here()) do
+			vim.list_extend(notes, t.notes)
+		end
+		open_links(notes)
+	end
+end
+
+-- One thread as text in a popup, so the cursor can move from comment to comment (j/k, m/M,
+-- the mouse) and the keys act on the comment under it.
+local view -- { win, buf, key, owner = { [row] = note index } }
+
+local function view_thread()
+	for _, t in ipairs(S and S.threads or {}) do
+		if view and t.key == view.key then
+			return t
+		end
+	end
+end
+
+local function close_view()
+	if view and vim.api.nvim_win_is_valid(view.win) then
+		vim.api.nvim_win_close(view.win, true)
+	end
+	view = nil
+end
+
+draw_view = function()
+	if not (view and vim.api.nvim_win_is_valid(view.win)) then
+		view = nil
+		return
+	end
+	local t = view_thread()
+	if not t then
+		return close_view() -- its first comment was deleted
+	end
+	local width = vim.api.nvim_win_get_width(view.win) - 2
+	local lines, owner = threads.lines(t, width, false, { base = project_url() })
+	local text, marks = {}, {}
+	for row, chunks in ipairs(lines) do
+		local line = ""
+		for _, ch in ipairs(chunks) do
+			table.insert(marks, { row - 1, #line, #line + #ch[1], type(ch[2]) == "table" and ch[2] or { ch[2] } })
+			line = line .. ch[1]
+		end
+		text[row] = line
+	end
+	vim.bo[view.buf].modifiable = true
+	vim.api.nvim_buf_set_lines(view.buf, 0, -1, false, text)
+	vim.bo[view.buf].modifiable = false
+	vim.api.nvim_buf_clear_namespace(view.buf, ns, 0, -1)
+	for _, m in ipairs(marks) do
+		for k, g in ipairs(m[4]) do
+			pcall(vim.api.nvim_buf_set_extmark, view.buf, ns, m[1], m[2], { end_col = m[3], hl_group = g, priority = 100 + k })
+		end
+	end
+	view.owner = owner
+	vim.api.nvim_win_set_height(view.win, math.max(3, math.min(#text, vim.o.lines - 8)))
+end
+
+local function note_here()
+	local t = view_thread()
+	local i = t and view.owner[vim.api.nvim_win_get_cursor(0)[1]]
+	return t, i and t.notes[i], i
+end
+
+local function view_jump(d)
+	local row = vim.api.nvim_win_get_cursor(0)[1]
+	local here = view.owner[row]
+	local n = vim.api.nvim_buf_line_count(view.buf)
+	local r = row + d
+	while r >= 1 and r <= n do
+		if view.owner[r] and view.owner[r] ~= here and view.owner[r - 1] ~= view.owner[r] then
+			return vim.api.nvim_win_set_cursor(0, { r, 0 })
+		end
+		r = r + d
+	end
+end
+
+function M.open_thread(t)
+	close_view()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.bo[buf].bufhidden = "wipe"
+	vim.bo[buf].filetype = "reviewthread"
+	local width = math.min(110, vim.o.columns - 8)
+	local k = M.config.keys
+	local win = vim.api.nvim_open_win(buf, true, {
+		relative = "editor",
+		style = "minimal",
+		row = 2,
+		col = math.floor((vim.o.columns - width) / 2),
+		width = width,
+		height = 3,
+		border = "rounded",
+		title = " " .. threads.summary(t):match("^(%S+)") .. " ",
+		footer = (" %s edit · %s delete · %s reply · %s resolve · %s react · %s links · %s/%s next/prev · q close "):format(
+			k.edit or "-",
+			k.delete or "-",
+			k.reply or "-",
+			k.resolve or "-",
+			k.react or "-",
+			k.open_links or "-",
+			k.next_comment or "-",
+			k.prev_comment or "-"
+		),
+		footer_pos = "right",
+	})
+	vim.wo[win].cursorline = true
+	vim.wo[win].wrap = false
+	vim.wo[win].winhighlight = FLOAT_WINHL
+	view = { win = win, buf = buf, key = t.key, owner = {} }
+	draw_view()
+	local function map(lhs, fn)
+		if lhs then
+			vim.keymap.set("n", lhs, M.guard(fn), { buffer = buf, nowait = true })
+		end
+	end
+	map("q", close_view)
+	map("<Esc>", close_view)
+	map(k.next_comment, function()
+		view_jump(1)
+	end)
+	map(k.prev_comment, function()
+		view_jump(-1)
+	end)
+	map(k.edit, function()
+		local th, n = note_here()
+		if not n then
+			return
+		end
+		if not ((n.mine and n.id) or (n.note_id and n.yours)) then
+			return notify("Only your own comments can be edited")
+		end
+		input("edit", function(text)
+			edit_note({ note = n, thread = th }, text)
+		end, n.body)
+	end)
+	map(k.delete, function()
+		local th, n = note_here()
+		if n then
+			delete_from({ { notes = { n } } })
+		end
+	end)
+	map(k.reply, function()
+		reply_to(view_thread())
+	end)
+	map(k.resolve, function()
+		resolve(view_thread())
+	end)
+	map(k.react, function()
+		local th, n, i = note_here()
+		if n then
+			react_to(n.note_id or (i == 1 and th.note_id) or nil)
+		end
+	end)
+	map(k.open_links, function()
+		local _, n = note_here()
+		if n then
+			open_links({ n })
+		end
+	end)
+	vim.api.nvim_create_autocmd("WinLeave", {
+		buffer = buf,
+		callback = function()
+			-- a comment box opened from here comes back; anywhere else closes the view
+			vim.schedule(function()
+				local cur = vim.api.nvim_get_current_win()
+				if view and view.win ~= cur and vim.api.nvim_win_get_config(cur).relative == "" then
+					close_view()
+				end
+			end)
+		end,
+	})
+end
+
+function M.thread_view()
+	if need_review() then
+		pick_thread(threads_here(), "Open thread", M.open_thread)
+	end
 end
 
 -- 👍 on the MR itself; again to take it back.
@@ -1864,7 +2047,7 @@ function M.panel_select()
 	elseif info.commit then
 		M.select_commit(info.commit)
 	elseif info.thread then
-		reply_to(info.thread)
+		M.open_thread(info.thread)
 	end
 end
 
@@ -1888,7 +2071,7 @@ end
 -- Sections like tuicr's `?`.
 local HELP = {
 	{ "Navigation", { "next_hunk", "prev_hunk", "next_file", "prev_file", "next_comment", "prev_comment", "next_commit", "prev_commit", "focus_next", "focus_prev" } },
-	{ "Comments", { "comment", "file_comment", "note", "reply", "edit", "delete", "fold", "threads", "open_links" } },
+	{ "Comments", { "comment", "file_comment", "note", "thread", "reply", "edit", "delete", "fold", "threads", "open_links" } },
 	{ "Review", { "reviewed", "refresh", "send", "close", "help" } },
 	{ "GitLab", { "publish", "resolve", "react", "upvote" } },
 }
@@ -2149,6 +2332,7 @@ ACTIONS = {
 	refresh = { fn = function() refresh(true) end, desc = "Reload comments and GitLab threads" },
 	focus_next = { fn = function() M.focus(1) end, desc = "Next pane (panel, old, new)" },
 	focus_prev = { fn = function() M.focus(-1) end, desc = "Previous pane" },
+	thread = { fn = M.thread_view, desc = "Open the thread here: move through its comments and act on each" },
 	threads = { fn = M.thread_list, desc = "All threads (general ones too)" },
 	open_links = { fn = M.open_links, desc = "Open the thread's images and links in the browser" },
 	send = { fn = M.send, desc = "Send unsent comments to Claude" },

@@ -44,6 +44,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `c` | New thread on the line, or the visual selection. The side is the window you are in | `c` |
 | `C` | Comment on the file | `C` |
 | `;c` | Comment on the whole review | `;c` |
+| `<CR>` | Open the thread at the cursor as text: `j`/`k`, `m`/`M` or the mouse move from comment to comment, and `i` `dd` `;r` `;o` act on the one under the cursor (`a`, `x` on the thread) | |
 | `a` | Reply to the thread at the cursor: yours, an agent's, or a GitLab one. Put the cursor on the code line the thread hangs under | |
 | `i` | Edit your comment at the cursor; on GitLab too when it is there (published, draft, or a reply you posted) | `i` |
 | `dd` | Delete your comment at the cursor (a picker when there are several) | `dd` |
@@ -115,6 +116,8 @@ Key names are the ones in `require("tuicr_review").config`.
   review in a tmux window and sends the comments when nvim exits; the `/tuicr` Claude Code mod uses it.
 - For GitLab: [`glab`](https://gitlab.com/gitlab-org/cli), authenticated (`glab auth login`)
 - Optional: jj (colocated repos), tmux
+  (changes elsewhere show as "top level") and an LSP server with call hierarchy (clangd,
+  pyright, rust-analyzer, gopls) for the edges.
 
 ## How it works
 
@@ -142,7 +145,10 @@ Key names are the ones in `require("tuicr_review").config`.
   styled. Images cannot be drawn inside virtual lines (nor in a terminal without an image
   protocol), so they show as `🖼 alt` and `;o` opens them. You show as `@username (you)` once
   your GitLab username is known (MR reviews), agents by name, and every other author in a
-  colour of their own.
+  colour of their own: tuicr's palette and hash, so a person has the same colour in both.
+  Threads are drawn as tuicr draws them, a box in the colour of whoever started it with a
+  `[@author] L12` badge per note. Every chooser (which comment, emoji, link) uses
+  Telescope when it is installed.
 - **Speed:** GitLab threads, drafts and reactions load in the background, in parallel, after
   the diff is on screen; the MR head is fetched while its details load; the project is
   addressed by its path, not glab's `:id` (a lookup per call).
@@ -183,5 +189,7 @@ Run it after upgrading tuicr or Neovim.
   checkout cannot be reviewed that way (its commits can, one at a time).
 - The prompt `tuicr-popup` builds gives line numbers without saying which commit a
   commit-view comment was made on.
+  plus up to 3 s for servers to attach). Only calls between changed functions are drawn, not
+  their unchanged callers.
 - Opening an MR and publishing still wait for GitLab (about a second); only the first 100
   discussions and MRs load.
