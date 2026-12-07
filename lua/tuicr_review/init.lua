@@ -597,8 +597,9 @@ local function draw_stacked(hs)
 		local virt = { { { blank, "Normal" }, { ("@@ -%d,%d +%d,%d @@"):format(os_, oc, ns_, nc), "ReviewHunk" } } }
 		for k, chunks in ipairs(code) do
 			local num = tostring(os_ + k - 1)
-			-- as the status column lays out a line: number, space, a sign slot (2), marker, bar
-			local line = { { (" "):rep(math.max(0, gutter - 5 - #num)) .. num .. "    ", "LineNr" }, { "▌", "ReviewDelSign" } }
+			-- as the status column lays out a line: number, space, a sign slot (2), marker,
+			-- space, bar
+			local line = { { (" "):rep(math.max(0, gutter - 6 - #num)) .. num .. "     ", "LineNr" }, { "▌", "ReviewDelSign" } }
 			vim.list_extend(line, chunks)
 			table.insert(line, { (" "):rep(math.max(0, width - vim.fn.strdisplaywidth(removed[k]))), "ReviewDel" })
 			table.insert(virt, line)
@@ -1104,6 +1105,32 @@ end
 -- Keys that would start editing. Everything else that edits fails on 'nomodifiable'.
 local BLOCK = { "i", "a", "I", "A", "o", "O", "s", "S", "C", "R", "gi", "gI", "p", "P" }
 
+-- j at the last line, k at the first: say so; the same key again (within 2 s) walks on to
+-- the next file's top or the previous file's bottom, as tuicr does.
+local function edge_move(d)
+	local key = d > 0 and "j" or "k"
+	local row, last = vim.fn.line("."), vim.fn.line("$")
+	local at_edge = vim.v.count1 == 1
+		and ((d > 0 and (row == last or vim.fn.foldclosedend(row) == last)) or (d < 0 and (row == 1 or vim.fn.foldclosed(row) == 1)))
+	if not at_edge or not S then
+		if S then
+			S.edge = nil
+		end
+		return vim.cmd("normal! " .. vim.v.count1 .. key)
+	end
+	local buf, side = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win() == S.old_win and "old" or "new"
+	local e = S.edge
+	if not (e and e.buf == buf and e.d == d and vim.uv.now() - e.at < 2000) then
+		S.edge = { buf = buf, d = d, at = vim.uv.now() }
+		return notify(d > 0 and "End of file: j again for the next file" or "Top of file: k again for the previous file")
+	end
+	S.edge = nil
+	M.step(d)
+	local win = side == "old" and valid_win(S.old_win) and S.old_win or S.new_win
+	vim.api.nvim_set_current_win(win)
+	vim.api.nvim_win_set_cursor(win, { d > 0 and 1 or vim.api.nvim_buf_line_count(vim.api.nvim_win_get_buf(win)), 0 })
+end
+
 -- The diff windows are read-only and carry the review keys only while you are in them: the
 -- new side is the real file, which stays editable everywhere else. Buffer-local maps the
 -- buffer already had are put back afterwards.
@@ -1128,6 +1155,16 @@ local function activate(buf)
 	if buf ~= S.panel_buf then
 		for _, lhs in ipairs(BLOCK) do
 			map("n", lhs, readonly, "read-only review")
+		end
+		for _, lhs in ipairs({ "j", "<Down>" }) do
+			map("n", lhs, function()
+				edge_move(1)
+			end, "Down; at the end, again for the next file")
+		end
+		for _, lhs in ipairs({ "k", "<Up>" }) do
+			map("n", lhs, function()
+				edge_move(-1)
+			end, "Up; at the top, again for the previous file")
 		end
 	end
 	for name, lhs in pairs(M.config.keys) do
@@ -1205,7 +1242,7 @@ local WIN_OPTS = { "number", "relativenumber", "signcolumn", "cursorline", "fold
 -- Fold column, line number, signs (diagnostics), the comment marker (the author's initial
 -- in their colour on the line a thread hangs from, like GitLab's avatar), then the diff bar
 -- right next to the code, as in tuicr. Virtual lines get no number.
-local STATUSCOLUMN = "%C%=%{v:virtnum==0?v:lnum:''} %s%{%v:lua.require'tuicr_review'.marker()%}%{%v:lua.require'tuicr_review'.bar()%}"
+local STATUSCOLUMN = "%C%=%{v:virtnum==0?v:lnum:''} %s%{%v:lua.require'tuicr_review'.marker()%} %{%v:lua.require'tuicr_review'.bar()%}"
 
 
 local function style(win, side)
