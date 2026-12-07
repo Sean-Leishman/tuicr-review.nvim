@@ -343,6 +343,7 @@ local function render_panel()
 	if S.mr then
 		add(("MR !%d %s"):format(S.mr.iid, S.mr.title or ""), "ReviewHeader")
 		add(("@%s %s → %s"):format(S.mr.author or "?", S.mr.source_branch or "?", S.mr.target_branch or "?"), "ReviewMeta")
+		add(("↗ open !%d in GitLab"):format(S.mr.iid), "ReviewLink", { url = S.mr.web_url })
 		local reactions = threads.reaction_text(S.mr_reactions)
 		if reactions ~= "" then
 			add(reactions)
@@ -1276,7 +1277,21 @@ local function input(title, on_submit, initial)
 		vim.bo[buf].modified = false
 	end
 	vim.wo[win].wrap = true
+	vim.wo[win].number, vim.wo[win].relativenumber, vim.wo[win].signcolumn = false, false, "no"
 	vim.wo[win].winhighlight = FLOAT_WINHL
+	-- Grow with the comment (wrapped lines count), from 6 rows up to most of the screen.
+	local function fit()
+		if not vim.api.nvim_win_is_valid(win) then
+			return
+		end
+		local rows = 1
+		for _, l in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+			rows = rows + math.max(1, math.ceil(vim.fn.strdisplaywidth(l) / width))
+		end
+		vim.api.nvim_win_set_height(win, math.max(6, math.min(rows, math.floor(vim.o.lines * 0.6))))
+	end
+	fit()
+	vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, { buffer = buf, callback = fit })
 	vim.wo[win].cursorline = false -- a float inherits the review window's, which reads as a dark bar
 	local function submit()
 		local text = vim.trim(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n"))
@@ -2048,6 +2063,8 @@ function M.panel_select()
 		M.select_commit(info.commit)
 	elseif info.thread then
 		M.open_thread(info.thread)
+	elseif info.url then
+		vim.ui.open(info.url)
 	end
 end
 

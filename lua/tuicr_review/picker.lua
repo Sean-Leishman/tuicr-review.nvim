@@ -47,6 +47,18 @@ local function preview_lines(mr)
 	return lines
 end
 
+-- Telescope pickers here open in normal mode: j/k move, <CR> picks, / starts the search,
+-- q or <Esc> closes.
+local function normal_mode_keys(bufnr, map)
+	local actions = require("telescope.actions")
+	map("n", "/", function()
+		vim.cmd("startinsert!")
+	end)
+	map("n", "q", function()
+		actions.close(bufnr)
+	end)
+end
+
 -- vim.ui.select through Telescope when it is installed (j/k, filtering), else vim.ui.select.
 function M.select(items, opts, on_choice)
 	if not pcall(require, "telescope") then
@@ -56,7 +68,7 @@ function M.select(items, opts, on_choice)
 	local actions = require("telescope.actions")
 	local action_state = require("telescope.actions.state")
 	require("telescope.pickers")
-		.new(require("telescope.themes").get_dropdown({}), {
+		.new(require("telescope.themes").get_dropdown({ initial_mode = "normal" }), {
 			prompt_title = opts.prompt or "Choose",
 			finder = require("telescope.finders").new_table({
 				results = items,
@@ -66,12 +78,13 @@ function M.select(items, opts, on_choice)
 				end,
 			}),
 			sorter = require("telescope.config").values.generic_sorter({}),
-			attach_mappings = function(bufnr)
+			attach_mappings = function(bufnr, map)
 				actions.select_default:replace(function()
 					local entry = action_state.get_selected_entry()
 					actions.close(bufnr)
 					on_choice(entry and entry.value)
 				end)
+				normal_mode_keys(bufnr, map)
 				return true
 			end,
 		})
@@ -149,7 +162,7 @@ function M.pick_mr(root, on_choice)
 		return "Merge requests: " .. SCOPES[scope][2] .. "  (<C-s> next list)"
 	end
 	pickers
-		.new({}, {
+		.new({ initial_mode = "normal" }, {
 			prompt_title = title(),
 			finder = finder(load()),
 			sorter = conf.generic_sorter({}),
@@ -171,6 +184,7 @@ function M.pick_mr(root, on_choice)
 						on_choice(entry.value)
 					end
 				end)
+				normal_mode_keys(bufnr, map)
 				map({ "i", "n" }, "<C-s>", function()
 					scope = scope % #SCOPES + 1
 					local picker = action_state.get_current_picker(bufnr)
