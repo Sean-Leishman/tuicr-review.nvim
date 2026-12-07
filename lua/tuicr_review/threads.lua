@@ -5,7 +5,6 @@ local markdown = require("tuicr_review.markdown")
 
 local M = {}
 
-M.AUTHOR_COLOURS = 8 -- ReviewAuthor1..8, one per author other than you and agents
 
 local function is_agent(author)
 	author = author or "user"
@@ -146,78 +145,106 @@ function M.build(ctx)
 	return list
 end
 
--- The same colour for an author every time: you and agents have their own.
-local function author_hl(n)
-	if n.done then
-		return "ReviewSent"
-	elseif n.kind == "agent" then
-		return "ReviewAgent"
-	elseif n.kind == "user" then
-		return "ReviewComment"
+-- 64-bit FNV-1a mod 6, as tuicr hashes. ULL literals are LuaJIT syntax, so they are compiled
+-- only there; plain Lua gets a stand-in.
+local fnv_mod6 = jit
+		and load([[
+	local bit = require("bit")
+	return function(name)
+		local h = 0xcbf29ce484222325ULL
+		for i = 1, #name do
+			h = bit.bxor(h, name:byte(i)) * 0x100000001b3ULL
+		end
+		return tonumber(h % 6ULL)
 	end
-	local sum = 0
-	for i = 1, #(n.author or "") do
-		sum = (sum * 31 + n.author:byte(i)) % 2 ^ 24
+]])()
+	or function(name)
+		return #name % 6
 	end
-	return "ReviewAuthor" .. (sum % M.AUTHOR_COLOURS + 1)
+
+-- tuicr's author colours: FNV-1a of the name into its six-colour palette (ReviewAuthor1..6),
+-- so a person has the same colour here as in tuicr. You have your own.
+function M.author_hl(n)
+	if n.kind == "user" then
+		return "ReviewYou"
+	end
+	local name = (n.author or ""):gsub("^@", ""):gsub(" %(you%)$", "")
+	return "ReviewAuthor" .. (fnv_mod6(name) + 1)
 end
 
--- Virtual lines for one thread. Resolved threads start folded.
+local function line_info(t)
+	if not t.start_line then
+		return ""
+	end
+	return t.start_line == t.end_line and ("L" .. t.start_line) or ("L%d-L%d"):format(t.start_line, t.end_line)
+end
+
+-- A thread as tuicr draws one: a box in the colour of whoever started it, a [@author] badge
+-- per note in that author's colour, the body as plain text. Resolved threads start folded.
 -- opts: { base = project URL for relative links and images }
+-- Also returns, per line, the index of the note it belongs to (nil for the frame).
 function M.lines(t, width, folded, opts)
 	local first = t.notes[1]
-	local badges = {}
+	local border = M.author_hl(first)
+	local states = {}
 	if t.draft then
-		table.insert(badges, "gitlab draft")
+		table.insert(states, "draft")
 	end
 	if t.resolved then
-		table.insert(badges, "resolved")
+		table.insert(states, "resolved")
 	end
 	if t.outdated then
-		table.insert(badges, "outdated")
+		table.insert(states, "outdated")
 	end
-	local hl = author_hl
-	if folded then
-		local text = (first.body or ""):gsub("%s+", " ")
-		if vim.fn.strdisplaywidth(text) > width - 20 then
-			text = vim.fn.strcharpart(text, 0, math.max(10, width - 21)) .. "…"
-		end
-		local more = #t.notes > 1 and (" · %d repl%s"):format(#t.notes - 1, #t.notes == 2 and "y" or "ies") or ""
-		local badge = #badges > 0 and (" · " .. table.concat(badges, " · ")) or ""
-		return { { { "  ▸ ", "ReviewBorder" }, { first.author, hl(first) }, { ": " .. text, "ReviewMeta" }, { more .. badge, "ReviewBadge" } } }
+	local corner = t.start_line and "├" or "╭"
+	local function fill(used)
+		return ("─"):rep(math.max(3, width - used))
 	end
-	local out = {}
-	for i, n in ipairs(t.notes) do
+	local function header(lead, n, extra)
+		local badge = (lead == "" and "[" or "↳ ") .. n.author .. (lead == "" and (#states > 0 and " " .. table.concat(states, " ") or "") .. "]" or "")
 		local meta = {}
-		local ago = M.ago(n.time)
-		if ago then
-			table.insert(meta, ago)
+		if extra ~= "" then
+			table.insert(meta, extra)
 		end
+		table.insert(meta, M.ago(n.time))
 		vim.list_extend(meta, n.tags or {})
 		local reactions = M.reaction_text(n.reactions)
 		if reactions ~= "" then
 			table.insert(meta, reactions)
 		end
-		if i == 1 then
-			vim.list_extend(meta, badges)
-		end
-		local lead = i == 1 and "  ┌─ " or "  │  ↳ "
-		table.insert(out, {
-			{ lead, "ReviewBorder" },
-			{ n.author or "?", { hl(n), "ReviewBold" } },
-			{ #meta > 0 and (" · " .. table.concat(meta, " · ")) or "", "ReviewMeta" },
-		})
-		local indent = i == 1 and "" or "   "
-		local ft = t.path and vim.filetype.match({ filename = t.path }) or nil
-		local body = markdown.render(n.body, width - 6 - #indent, hl(n), { ft = ft, base = (opts or {}).base })
+		local meta_text = (lead == "" and " " or " · ") .. table.concat(meta, " · ") .. " "
+		local prefix = "  " .. corner .. "── "
+		local used = vim.fn.strdisplaywidth(prefix .. badge .. meta_text)
+		return {
+			{ prefix, border },
+			{ badge, { M.author_hl(n), "ReviewBold" } },
+			{ meta_text, "ReviewMeta" },
+			{ fill(used), border },
+		}
+	end
+	if folded then
+		local text = (first.body or ""):gsub("%s+", " ")
+		local more = #t.notes > 1 and (" +%d" .. (#t.notes == 2 and " reply" or " replies")):format(#t.notes - 1) or ""
+		local line = header("", first, line_info(t))
+		line[4] = { "▸ " .. vim.fn.strcharpart(text, 0, math.max(10, width - vim.fn.strdisplaywidth(line[1][1] .. line[2][1] .. line[3][1]) - #more - 3)) .. more, "ReviewMeta" }
+		return { line }, { 1 }
+	end
+	local out, owner = {}, {}
+	local ft = t.path and vim.filetype.match({ filename = t.path }) or nil
+	for i, n in ipairs(t.notes) do
+		owner[#out + 1] = i
+		table.insert(out, header(i == 1 and "" or "↳", n, i == 1 and line_info(t) or ""))
+		local body_hl = n.done and "ReviewSent" or "ReviewBody"
+		local body = markdown.render(n.body, width - 5, body_hl, { ft = ft, base = (opts or {}).base })
 		for _, chunks in ipairs(body) do
-			local line = { { "  │ ", "ReviewBorder" }, { indent, hl(n) } }
+			local line = { { "  │  ", border } }
 			vim.list_extend(line, chunks)
 			table.insert(out, line)
+			owner[#out] = i
 		end
 	end
-	table.insert(out, { { "  └─", "ReviewBorder" } })
-	return out
+	table.insert(out, { { "  ╰" .. ("─"):rep(math.max(3, width - 3)), border } })
+	return out, owner
 end
 
 -- One line, for lists.

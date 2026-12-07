@@ -47,6 +47,37 @@ local function preview_lines(mr)
 	return lines
 end
 
+-- vim.ui.select through Telescope when it is installed (j/k, filtering), else vim.ui.select.
+function M.select(items, opts, on_choice)
+	if not pcall(require, "telescope") then
+		return vim.ui.select(items, opts, on_choice)
+	end
+	local format = opts.format_item or tostring
+	local actions = require("telescope.actions")
+	local action_state = require("telescope.actions.state")
+	require("telescope.pickers")
+		.new(require("telescope.themes").get_dropdown({}), {
+			prompt_title = opts.prompt or "Choose",
+			finder = require("telescope.finders").new_table({
+				results = items,
+				entry_maker = function(item)
+					local text = format(item):gsub("\n", " ")
+					return { value = item, display = text, ordinal = text }
+				end,
+			}),
+			sorter = require("telescope.config").values.generic_sorter({}),
+			attach_mappings = function(bufnr)
+				actions.select_default:replace(function()
+					local entry = action_state.get_selected_entry()
+					actions.close(bufnr)
+					on_choice(entry and entry.value)
+				end)
+				return true
+			end,
+		})
+		:find()
+end
+
 -- Calls on_choice(mr) with the list entry of the chosen MR.
 function M.pick_mr(root, on_choice)
 	local scope = 1
@@ -71,7 +102,7 @@ function M.pick_mr(root, on_choice)
 		if #list == 0 then
 			return vim.notify("No open merge requests", vim.log.levels.INFO, { title = "review" })
 		end
-		return vim.ui.select(list, {
+		return M.select(list, {
 			prompt = "Review merge request",
 			format_item = function(mr)
 				return ("!%d %s (@%s) %s → %s %s"):format(mr.iid, mr.title, mr.author.username, mr.source_branch, mr.target_branch, flags(mr))
