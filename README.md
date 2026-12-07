@@ -71,6 +71,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `r` | Toggle the file reviewed (stored in the tuicr session) | `r` |
 | `;o` | Open the thread's images and links in the browser | |
 | `;t` | Threads pane on the right: every thread (this file's first), the selected one in full below. Moving in the list follows the code; moving in the code selects the thread on that line. In it, `<CR>` goes to the thread, `a` `i` `dd` `x` `;r` `;o` `;m` act on the comment under the cursor or the selected thread, `m`/`M` step threads, `q` closes | |
+| `;g` | Call graph of the changed functions, drawn on the right; the file panel and `}` then go callees first. `<CR>` on the order list jumps to a function | |
 | `R` | Reload comments and GitLab threads | (`:e`) |
 | `<Tab>` / `<S-Tab>` | Next / previous pane: panel, old, new | `<Tab>` |
 | `;S` | Send unsent comments to Claude | |
@@ -94,6 +95,8 @@ Outside a review, these global maps open one or act on the open one:
 | `<leader>cs` `cP` | `:ReviewSend` `:ReviewPublish` | Send to Claude, publish to GitLab |
 | `<leader>cn` `cp` `cq` | | Next / previous file, close |
 | | `:ReviewThreads` `:ReviewRefresh` `:ReviewHelp` | |
+| | `:ReviewGraph` | The `;g` graph |
+| | `:ReviewDiagram [file]` | Draw the ```` ```mermaid ```` block at the cursor (in Claude's reply, a note, any buffer), or a `.mmd` file, as text on the right |
 | | `:ReviewClose` | Close the review. Always gets you out, even when the review is broken (see below) |
 
 The comment box submits with `:w` or `<C-s>`; `q` cancels.
@@ -129,6 +132,8 @@ Key names are the ones in `require("tuicr_review").config`.
   review in a tmux window and sends the comments when nvim exits; the `/tuicr` Claude Code mod uses it.
 - For GitLab: [`glab`](https://gitlab.com/gitlab-org/cli), authenticated (`glab auth login`)
 - Optional: jj (colocated repos), tmux
+- For `;g` and `:ReviewDiagram`: [mermaid-ascii](https://github.com/AlexanderGrooff/mermaid-ascii)
+  (without it you get the mermaid source). `;g` also needs a treesitter parser for the language
   (changes elsewhere show as "top level"). Edges come from the LSP server: its call hierarchy
   (clangd, pyright, rust-analyzer, gopls), else go-to-definition on each call site
   (lua-language-server). With no server, a call counts only when it names a changed function
@@ -215,6 +220,7 @@ Run it after upgrading tuicr or Neovim.
   checkout cannot be reviewed that way (its commits can, one at a time).
 - The prompt `tuicr-popup` builds gives line numbers without saying which commit a
   commit-view comment was made on.
+- `;g` blocks while it asks the LSP server: once or twice per changed function, or once per
   matching call site without call hierarchy (up to 3 s each, plus up to 3 s for servers to
   attach). Only calls between changed functions are drawn, not
   their unchanged callers.

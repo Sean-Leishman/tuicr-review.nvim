@@ -53,6 +53,7 @@ M.config = {
 		versions = ";v", -- changes since an earlier version (after a rebase, the next round)
 		made = ";m", -- the code as the thread at the cursor was made on
 		threads = ";t",
+		graph = ";g",
 		open_links = ";o", -- images and links in the thread, in the browser
 		send = ";S",
 		publish = ";P",
@@ -1190,7 +1191,7 @@ local function layout()
 	vim.api.nvim_win_set_width(S.panel_win, PANEL_WIDTH)
 	local pane_width = 0
 	if pane and valid_win(pane.win) then
-		pane_width = math.max(45, math.floor(vim.o.columns * 0.3))
+		pane_width = math.min(90, math.max(50, math.floor(vim.o.columns / 3)))
 		vim.api.nvim_win_set_width(pane.win, pane_width)
 	end
 	if valid_win(S.old_win) then
@@ -1881,7 +1882,12 @@ local function input(title, on_submit, initial, thread)
 	local width = math.min(90, vim.o.columns - 6)
 	local place = { relative = "cursor", row = 1, col = 0 }
 	local context
-	if thread then
+	local docked = pane and valid_win(pane.win)
+	if docked then
+		-- The pane is open: write at its foot, where there is room and the thread is in view.
+		width = vim.api.nvim_win_get_width(pane.win) - 2
+		place = { relative = "win", win = pane.win, row = vim.api.nvim_win_get_height(pane.win), col = 0, anchor = "SW" }
+	elseif thread then
 		local cbuf = vim.api.nvim_create_buf(false, true)
 		vim.bo[cbuf].bufhidden = "wipe"
 		local rows = write_chunks(cbuf, (threads.lines(thread, width - 2, false, { base = project_url() })))
@@ -1906,6 +1912,8 @@ local function input(title, on_submit, initial, thread)
 	local win = vim.api.nvim_open_win(buf, true, {
 		style = "minimal", -- none of the review window's gutter or ~ markers
 		relative = place.relative,
+		win = place.win,
+		anchor = place.anchor,
 		row = place.row,
 		col = place.col,
 		width = width,
@@ -1942,7 +1950,8 @@ local function input(title, on_submit, initial, thread)
 		for _, l in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
 			rows = rows + math.max(1, math.ceil(vim.fn.strdisplaywidth(l) / width))
 		end
-		vim.api.nvim_win_set_height(win, math.max(6, math.min(rows, math.floor(vim.o.lines * 0.6))))
+		local most = docked and (vim.api.nvim_win_get_height(pane.win) - 4) or math.floor(vim.o.lines * 0.6)
+		vim.api.nvim_win_set_height(win, math.max(6, math.min(rows, most)))
 	end
 	fit()
 	vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, { buffer = buf, callback = fit })
@@ -2796,6 +2805,65 @@ goto_thread = function(t)
 	notify(t.path .. " is not in this view")
 end
 
+-- The changed functions and the calls between them, drawn on the right. The file panel and
+-- `}` then follow the graph, callees first; <CR> on the order list jumps to a function.
+function M.graph()
+	if not need_review() then
+		return
+	end
+	notify("Building the call graph…")
+	local graph, diagram = require("tuicr_review.graph"), require("tuicr_review.diagram")
+	local nodes, edges, guessed = graph.build(S.view)
+	local commit = S.view.commit and S.view.commit.sha
+	if #nodes == 0 then
+		return notify("No changed code to graph")
+	end
+
+	local rank, was = {}, {}
+	for i, n in ipairs(nodes) do
+		rank[n.path] = rank[n.path] or i
+	end
+	for i, f in ipairs(S.view.files) do
+		was[f] = i
+	end
+	local cur = S.view.files[S.cur]
+	table.sort(S.view.files, function(a, b)
+		local ra, rb = rank[a.path] or math.huge, rank[b.path] or math.huge
+		if ra ~= rb then
+			return ra < rb
+		end
+		return was[a] < was[b]
+	end)
+	for i, f in ipairs(S.view.files) do
+		if f == cur then
+			S.cur = i
+		end
+	end
+	render()
+
+	local mermaid = graph.mermaid(nodes, edges)
+	local lines, err = diagram.ascii(mermaid)
+	if not lines then
+		lines = vim.list_extend(vim.list_extend(err, { "" }), mermaid)
+	end
+	vim.list_extend(lines, { "", "Review order, callees first (<CR> jumps)" })
+	local first = #lines + 1
+	for i, n in ipairs(nodes) do
+		table.insert(lines, ("%2d %s  %s:%d"):format(i, n.name, n.path, n.row + 1))
+	end
+	if guessed > 0 then
+		vim.list_extend(lines, { "", ("No LSP server for %d functions: their calls were matched by name, within the file"):format(guessed) })
+	end
+	local buf = diagram.window(lines)
+	vim.keymap.set("n", "<CR>", function()
+		local n = nodes[vim.api.nvim_win_get_cursor(0)[1] - first + 1]
+		if n then
+			-- start_line and commit: back to the view the graph was built in
+			goto_thread({ path = n.path, side = "new", start_line = n.row + 1, end_line = n.row + 1, commit = commit })
+		end
+	end, { buffer = buf })
+end
+
 function M.panel_select()
 	local info = S and S.panel_rows[vim.api.nvim_win_get_cursor(0)[1]]
 	if not info then
@@ -2832,7 +2900,7 @@ end
 local HELP = {
 	{ "Navigation", { "next_hunk", "prev_hunk", "next_file", "prev_file", "next_comment", "prev_comment", "next_commit", "prev_commit", "versions", "made", "focus_next", "focus_prev" } },
 	{ "Comments", { "comment", "file_comment", "note", "thread", "reply", "edit", "delete", "fold", "fold_all", "threads", "open_links" } },
-	{ "Review", { "layout", "reviewed", "refresh", "send", "close", "help" } },
+	{ "Review", { "layout", "reviewed", "graph", "refresh", "send", "close", "help" } },
 	{ "GitLab", { "publish", "resolve", "react", "upvote" } },
 }
 
@@ -3098,6 +3166,7 @@ ACTIONS = {
 	made = { fn = M.made, desc = "The code as it was when the thread here was made" },
 	thread = { fn = M.thread_view, desc = "The thread here, in the threads pane" },
 	threads = { fn = function() M.pane() end, desc = "Threads pane: every thread, the selected one in full" },
+	graph = { fn = M.graph, desc = "Call graph of the changed functions; files reordered callees first" },
 	open_links = { fn = M.open_links, desc = "Open the thread's images and links in the browser" },
 	send = { fn = M.send, desc = "Send unsent comments to Claude" },
 	publish = { fn = M.publish, desc = "Publish comments to the GitLab MR" },
@@ -3141,6 +3210,7 @@ function M.setup(opts)
 		M.close()
 	end, { desc = "Close the review (always works, even when it is broken)" })
 	cmd("ReviewHelp", M.help, { desc = "Review keys and commands" })
+	cmd("ReviewGraph", M.graph, { desc = "Call graph of the changed functions; files reordered callees first" })
 	cmd("ReviewDiagram", function(o)
 		require("tuicr_review.diagram").show(o.args)
 	end, { nargs = "?", complete = "file", desc = "Draw the ```mermaid block at the cursor, or [file], as text" })
@@ -3166,6 +3236,18 @@ function M.setup(opts)
 		end),
 	})
 	vim.api.nvim_create_autocmd("VimResized", { group = group, callback = M.guard(layout) })
+	-- Fixed widths for the file panel and threads pane, the code gets the rest: put back after
+	-- any window opens or closes (nvim evens windows out on its own).
+	vim.api.nvim_create_autocmd({ "WinNew", "WinClosed" }, {
+		group = group,
+		callback = function()
+			vim.schedule(M.guard(function()
+				if S and S.tab == vim.api.nvim_get_current_tabpage() then
+					layout()
+				end
+			end))
+		end,
+	})
 	vim.api.nvim_create_autocmd("CursorMoved", { group = group, callback = M.guard(M.pane_follow_cursor) })
 	vim.api.nvim_create_autocmd("TabClosed", {
 		group = group,
