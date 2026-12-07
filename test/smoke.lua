@@ -369,6 +369,69 @@ vim.cmd("ReviewClose")
 check(#vim.api.nvim_list_tabpages() == 1 and vim.bo[fbuf].modifiable and vim.fn.maparg("c", "n", false, true).buffer ~= 1
 	and #vim.tbl_filter(function(b) return vim.api.nvim_buf_get_name(b):find("^review://") end, vim.api.nvim_list_bufs()) == 0,
 	":ReviewClose when the plugin has lost the review")
+-- The code changing under the review: Claude edits, a new file, a commit, a rebase.
+local function sh(cmd)
+	return vim.system({ "sh", "-c", cmd }, { cwd = repo, text = true }):wait()
+end
+local function thread_row(text)
+	local b = vim.api.nvim_win_get_buf(wins().new)
+	for _, m in ipairs(vim.api.nvim_buf_get_extmarks(b, ns, 0, -1, { details = true })) do
+		for _, l in ipairs(m[4].virt_lines or {}) do
+			for _, ch in ipairs(l) do
+				if tostring(ch[1]):find(text, 1, true) then
+					return m[2] + 1
+				end
+			end
+		end
+	end
+end
+os.remove((session_file():gsub("%.json$", ".gitlab.json"))) -- a local branch from here on, not MR !7
+vim.cmd("Review main")
+w = wins()
+vim.api.nvim_set_current_win(w.new)
+vim.api.nvim_win_set_cursor(0, { 7, 0 })
+vim.api.nvim_feedkeys("c", "x", false)
+type_comment("about x7")
+wait(function()
+	return thread_row("about x7") == 7
+end, "comment on line 7")
+sh("printf -- '-- one\\n-- two\\n' | cat - f.lua > f.tmp && mv f.tmp f.lua")
+wait(function()
+	return thread_row("about x7") == 9
+end, "an edit on disk shows, and the comment moves with its line")
+sh("echo 'return 2' > h.lua")
+wait(function()
+	return panel_text():find("h.lua", 1, true) ~= nil
+end, "a new file joins the list")
+sh("sed -i 's/^local x7 = 7$/local x7 = 70/' f.lua")
+wait(function()
+	return virt_text(vim.api.nvim_win_get_buf(wins().new)):find("outdated made on", 1, true) ~= nil
+end, "changing the commented line makes the thread outdated, folded with where it was made")
+vim.api.nvim_set_current_win(wins().new)
+vim.api.nvim_win_set_cursor(0, { 7, 0 })
+pick = "about x7"
+vim.api.nvim_feedkeys(";m", "x", false)
+w = wins()
+check(vim.wo[w.new].winbar:find("as commented on", 1, true) ~= nil
+	and vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w.new), 6, 7, false)[1] == "local x7 = 7"
+	and thread_row("about x7") == 7, ";m shows the code as it was, the comment on its line")
+vim.api.nvim_feedkeys("(", "x", false)
+sh("git add -A && git commit -qm 'D: edits'")
+wait(function()
+	return panel_text():find("Commits 3", 1, true) ~= nil
+end, "a commit shows up in the review")
+pick = "v1"
+vim.api.nvim_feedkeys(";v", "x", false)
+check(vim.wo[wins().new].winbar:find("since v1", 1, true) ~= nil and panel_text():find("h.lua", 1, true) ~= nil, ";v shows what changed since an earlier version")
+vim.api.nvim_feedkeys("(", "x", false)
+sh("git checkout -q main && echo 'more' > m.txt && git add m.txt && git commit -qm 'main moves' && git checkout -q feature && git rebase -q main")
+local new_base = vim.trim(sh("git merge-base main HEAD").stdout or ""):sub(1, 8)
+wait(function()
+	return panel_text():find("base " .. new_base, 1, true) ~= nil
+end, "a rebase onto main moves the review's base")
+check(virt_text(vim.api.nvim_win_get_buf(wins().new)):find("about x7", 1, true) ~= nil, "and the comments are still there")
+review.close()
+
 say(failures == 0 and "all passed" or (failures .. " failed"))
 return failures
 end

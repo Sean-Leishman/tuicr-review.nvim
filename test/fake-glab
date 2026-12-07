@@ -27,6 +27,7 @@ case "$method $path" in
 	"POST projects/1/merge_requests/7/draft_notes/bulk_publish") echo '' ;;
 	"POST projects/1/merge_requests/7/discussions/d1/notes") echo '{"id":99}' ;;
 	"PUT projects/1/merge_requests/7/discussions/"*) echo '{}' ;;
+	"GET projects/1/merge_requests/7/versions") echo '[{"head_commit_sha":"'$MR_HEAD'","base_commit_sha":"'$MR_BASE'","created_at":"2026-12-07T10:00:00Z"}]' ;;
 	"POST graphql") echo '{"data":{"project":{"mergeRequest":{"awardEmoji":{"nodes":[]},"notes":{"nodes":[{"id":"gid://gitlab/DiffNote/101","awardEmoji":{"nodes":[{"name":"eyes","user":{"username":"bob"}}]}}]}}}}}' ;;
 	"GET projects/1/merge_requests/7/"*award_emoji | "GET projects/1/merge_requests/7/award_emoji") echo '[]' ;;
 	"POST projects/1/merge_requests/7/"*award_emoji | "POST projects/1/merge_requests/7/award_emoji") echo '{"id":1}' ;;
