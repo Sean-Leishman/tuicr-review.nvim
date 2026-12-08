@@ -131,6 +131,38 @@ function M.bar()
 	return column("bars")
 end
 
+-- The line's highest-priority sign (diagnostics and the like), 2 cells; not gitsigns'.
+local skip_ns = {}
+function M.signs()
+	if vim.v.virtnum ~= 0 then
+		return "  "
+	end
+	local buf = vim.api.nvim_win_get_buf(vim.g.statusline_winid or vim.api.nvim_get_current_win())
+	local row = vim.v.lnum - 1
+	local best
+	for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, -1, { row, 0 }, { row, -1 }, { type = "sign", details = true })) do
+		local d = m[4]
+		if d.sign_text and skip_ns[d.ns_id] == nil then
+			local name = ""
+			for n, id in pairs(vim.api.nvim_get_namespaces()) do
+				if id == d.ns_id then
+					name = n
+				end
+			end
+			skip_ns[d.ns_id] = name:find("gitsigns") ~= nil
+		end
+		if d.sign_text and not skip_ns[d.ns_id] and (not best or (d.priority or 0) > (best.priority or 0)) then
+			best = d
+		end
+	end
+	if not best then
+		return "  "
+	end
+	local text = vim.fn.strcharpart(best.sign_text, 0, 2)
+	text = text .. (" "):rep(math.max(0, 2 - vim.fn.strdisplaywidth(text)))
+	return best.sign_hl_group and ("%#" .. best.sign_hl_group .. "#" .. text .. "%*") or text
+end
+
 function M.marker()
 	return column("markers")
 end
@@ -1242,13 +1274,15 @@ local WIN_OPTS = { "number", "relativenumber", "signcolumn", "cursorline", "fold
 -- Fold column, line number, signs (diagnostics), the comment marker (the author's initial
 -- in their colour on the line a thread hangs from, like GitLab's avatar), then the diff bar
 -- right next to the code, as in tuicr. Virtual lines get no number.
-local STATUSCOLUMN = "%C%=%{v:virtnum==0?v:lnum:''} %s%{%v:lua.require'tuicr_review'.marker()%} %{%v:lua.require'tuicr_review'.bar()%}"
+-- The sign slot is drawn here too, without gitsigns': its bar would sit two cells left of
+-- the review's own diff bar and mark the same lines.
+local STATUSCOLUMN = "%C%=%{v:virtnum==0?v:lnum:''} %{%v:lua.require'tuicr_review'.signs()%}%{%v:lua.require'tuicr_review'.marker()%} %{%v:lua.require'tuicr_review'.bar()%}"
 
 
 local function style(win, side)
 	local wo = vim.wo[win]
 	-- The fold column marks the unchanged code diff mode folds away, open (-) or shut (+).
-	wo.number, wo.relativenumber, wo.signcolumn, wo.cursorline, wo.foldcolumn, wo.wrap = true, false, "yes:1", true, "1", false
+	wo.number, wo.relativenumber, wo.signcolumn, wo.cursorline, wo.foldcolumn, wo.wrap = true, false, "no", true, "1", false
 	wo.winhighlight = WINHL[side]
 	wo.fillchars = "diff:╱"
 	wo.statuscolumn = STATUSCOLUMN
