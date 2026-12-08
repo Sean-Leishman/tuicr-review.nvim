@@ -126,14 +126,11 @@ end
 -- Fetch refs/merge-requests/N/head from the target project (so MRs from forks work); the
 -- MR's base is an ancestor of it. Returns the running process: start it, then :wait().
 function M.fetch(root, iid)
-	return vim.system({
-		"git",
-		"-C",
-		root,
+	return vim.system(git.cmd(root, {
 		"fetch",
 		M.remote,
 		("+refs/merge-requests/%s/head:refs/remotes/%s/mr/%s"):format(iid, M.remote, iid),
-	}, { text = true })
+	}, true), { text = true })
 end
 
 -- Put the fetched MR head in the working copy.
@@ -146,6 +143,9 @@ function M.checkout(root, mr)
 		return true
 	end
 	if git.is_jj(root) then
+		if git.jj_only(root) then
+			git.jj(root, { "git", "import" }) -- jj only picks up refs fetched into its store on import
+		end
 		local _, jerr = git.jj(root, { "new", head })
 		if jerr then
 			return nil, "jj new: " .. jerr

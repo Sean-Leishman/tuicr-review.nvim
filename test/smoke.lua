@@ -446,6 +446,20 @@ end, "a rebase onto main moves the review's base")
 check(virt_text(vim.api.nvim_win_get_buf(wins().new)):find("about x7", 1, true) ~= nil, "and the comments are still there")
 review.close()
 
+-- Several commits as one diff: V over their rows in the panel, then <CR>.
+vim.cmd("Review main")
+vim.api.nvim_set_current_win(wins().panel)
+local first_commit = 1
+for r, l in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+	if l:find("all commits", 1, true) then
+		first_commit = r + 1
+	end
+end
+vim.api.nvim_win_set_cursor(0, { first_commit, 0 })
+vim.api.nvim_feedkeys("Vj\r", "x", false)
+check(vim.wo[wins().new].winbar:find("commits 1-2 of", 1, true) ~= nil, "V over commits then <CR> reviews them as one diff")
+review.close()
+
 -- Stacked: one diff window, removed lines above their place, added lines marked.
 vim.cmd("Review main")
 vim.api.nvim_feedkeys(";d", "x", false)

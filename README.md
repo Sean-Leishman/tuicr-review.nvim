@@ -12,8 +12,10 @@ Code review in Neovim for agent-written diffs and GitLab merge requests.
 - **Notes to GitLab:** the same comments go to the MR as draft notes (the drafts gitlab.nvim
   and the web UI show) and are published as one review. Reply to and resolve GitLab threads in place.
 - **One commit at a time:** step through the commits of the range, each with LSP.
-- **jj:** revsets work in colocated repos (`master@origin`, `trunk()`, change ids), commits are
-  listed by change id, and an MR is checked out with `jj new`.
+- **jj:** colocated or not. Revsets work (`master@origin`, `trunk()`, change ids), commits are
+  listed by change id, and an MR is checked out with `jj new`. A repo without a colocated
+  `.git` is read from the git store jj keeps in `.jj/repo/store/git`, its working copy
+  through jj (`@` holds your edits; `@-` is what git calls HEAD).
 
 ## Layout
 
@@ -66,6 +68,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `;d` | Stacked / side by side | `:diff` |
 | `}` / `{` | Next / previous file | `}` / `{` |
 | `)` / `(` | Next / previous commit; past the last comes the whole range | `)` / `(` |
+| `V` + `<CR>` | In the panel's commit list: the selected commits as one diff (oldest's parent to newest) | |
 | `;v` | Changes since an earlier version: an MR's pushed versions and every HEAD the review has seen (after Claude's next round, or a rebase) | |
 | `;m` | The code as it was when the thread at the cursor was made, the thread on its own line (also in the threads pane) | |
 | `r` | Toggle the file reviewed (stored in the tuicr session) | `r` |
@@ -208,7 +211,9 @@ Key names are the ones in `require("tuicr_review").config`.
 
 ## Testing
 
-`test/smoke.sh` builds a scratch repo with two commits and drives a review headlessly. tuicr
+`test/smoke.sh` builds a scratch repo with two commits and drives a review headlessly;
+`test/jj.sh` does the jj cases (colocated and not: commits, uncommitted work, one commit,
+live refresh, an MR). tuicr
 stores the comments and `test/fake-glab` stands in for GitLab. It covers comments, agent
 replies, alignment, reviewed marks, deletion, the commit view, replies, resolve and publish.
 Run it after upgrading tuicr or Neovim.
