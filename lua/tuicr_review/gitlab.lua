@@ -63,7 +63,7 @@ end
 local project_refs = {}
 local function project(root)
 	if not project_refs[root] then
-		local url = vim.trim(git.git(root, { "remote", "get-url", M.remote }) or "")
+		local url = vim.trim(git.git(root, { "remote", "get-url", M.remote }, true) or "")
 		local path = url:match("^https?://[^/]+/(.-)%.git$")
 			or url:match("^https?://[^/]+/(.-)/?$")
 			or url:match("^[^@]+@[^:]+:(.-)%.git$")
