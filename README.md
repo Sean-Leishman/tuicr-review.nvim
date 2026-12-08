@@ -13,9 +13,12 @@ Code review in Neovim for agent-written diffs and GitLab merge requests.
   and the web UI show) and are published as one review. Reply to and resolve GitLab threads in place.
 - **One commit at a time:** step through the commits of the range, each with LSP.
 - **jj:** colocated or not. Revsets work (`master@origin`, `trunk()`, change ids), commits are
-  listed by change id, and an MR is checked out with `jj new`. A repo without a colocated
-  `.git` is read from the git store jj keeps in `.jj/repo/store/git`, its working copy
-  through jj (`@` holds your edits; `@-` is what git calls HEAD).
+  listed by change id, and an MR is checked out with `jj new`. A working copy without a
+  `.git` (a non-colocated repo, or a `jj workspace add` workspace) is reviewed through a
+  shadow git dir in the cache: it borrows jj's objects, ignores `/.jj/`, and keeps its HEAD
+  and index at `@-`, so the working copy is plain git (`status`, `diff HEAD`, new files) and
+  nothing makes jj snapshot. Fetching an MR (then `jj git import`) and worktrees use jj's
+  own store.
 
 ## Layout
 
@@ -212,8 +215,8 @@ Key names are the ones in `require("tuicr_review").config`.
 ## Testing
 
 `test/smoke.sh` builds a scratch repo with two commits and drives a review headlessly;
-`test/jj.sh` does the jj cases (colocated and not: commits, uncommitted work, one commit,
-live refresh, an MR). tuicr
+`test/jj.sh` does the jj cases (colocated, non-colocated, and a workspace: commits,
+uncommitted work, one commit, live refresh, an MR). tuicr
 stores the comments and `test/fake-glab` stands in for GitLab. It covers comments, agent
 replies, alignment, reviewed marks, deletion, the commit view, replies, resolve and publish.
 Run it after upgrading tuicr or Neovim.

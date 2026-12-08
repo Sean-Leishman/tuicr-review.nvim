@@ -1,7 +1,7 @@
 -- Git side of the review: what changed between a base commit and the working tree.
 -- The new side of every diff is the working tree, so it is always a real file buffer
--- (LSP, treesitter, edits). jj works through its colocated git repo, or, when it has none,
--- through the git store it keeps in .jj, with jj for the working copy (see M.jj_only).
+-- (LSP, treesitter, edits). jj works through its colocated git repo, or, when it has none
+-- (a non-colocated repo, or a `jj workspace add` workspace), through a shadow git dir.
 local M = {}
 
 local function run(cmd)
@@ -12,24 +12,66 @@ local function run(cmd)
 	return r.stdout
 end
 
--- Roots of jj repos with no colocated .git -> the git store jj keeps their commits in.
-local stores = {}
+-- A jj working copy with no .git of its own is reviewed through a shadow git dir of ours,
+-- in the cache: it borrows jj's objects (objects/info/alternates), ignores /.jj/, and has
+-- HEAD and its own index at @- (jj's "HEAD"). Every working-copy question is then plain git
+-- (`git status`, `git diff HEAD`, untracked files), as in any repo, and nothing makes jj
+-- snapshot. What must reach jj (fetching an MR, worktrees) goes to jj's real store instead.
+local jjonly = {} -- root -> { store, shadow, head = sha the shadow is at, at = last sync }
 
 function M.jj_only(root)
-	return stores[root] ~= nil
+	return jjonly[root] ~= nil
 end
 
--- git for a repo root. bare: without the working tree (worktree commands, on jj's store).
-function M.cmd(root, args, bare)
-	local store = stores[root]
-	if not store then
+local function shadow_dir(root, store)
+	local dir = vim.fn.stdpath("cache") .. "/review/jjgit/" .. vim.fn.sha256(root):sub(1, 12)
+	if not vim.uv.fs_stat(dir .. "/HEAD") then
+		vim.fn.mkdir(dir, "p")
+		local _, err = run({ "git", "init", "-q", "--bare", dir })
+		if err then
+			return nil, "git init: " .. err
+		end
+	end
+	vim.fn.mkdir(dir .. "/info", "p")
+	vim.fn.writefile({ "/.jj/" }, dir .. "/info/exclude")
+	vim.fn.mkdir(dir .. "/objects/info", "p")
+	vim.fn.writefile({ store .. "/objects" }, dir .. "/objects/info/alternates")
+	return dir
+end
+
+-- Point the shadow's HEAD and index at @-. Read without a snapshot (--ignore-working-copy);
+-- at most once a second unless forced, since git commands run often.
+local function sync(root, force)
+	local s = jjonly[root]
+	local now = vim.uv.now()
+	if not force and s.at and now - s.at < 1000 then
+		return s.head
+	end
+	s.at = now
+	local out = run({ "jj", "-R", root, "--ignore-working-copy", "--color", "never", "log", "--no-graph", "-r", "@-", "-T", 'commit_id ++ "\n"' })
+	local sha = out and vim.split(vim.trim(out), "\n")[1]
+	if sha and sha ~= "" and sha ~= s.head then
+		run({ "git", "--git-dir=" .. s.shadow, "update-ref", "--no-deref", "HEAD", sha })
+		run({ "git", "--git-dir=" .. s.shadow, "read-tree", sha })
+		-- stat data, so later diffs read only the files that changed (exit 1: some did)
+		vim.system({ "git", "--git-dir=" .. s.shadow, "--work-tree=" .. root, "update-index", "-q", "--refresh" }):wait()
+		s.head = sha
+	end
+	return s.head
+end
+
+-- git for a repo root. store: run on jj's real store (fetch, worktrees, remotes), not the
+-- shadow; ignored in a plain git repo.
+function M.cmd(root, args, store)
+	local s = jjonly[root]
+	if not s then
 		return vim.list_extend({ "git", "-C", root }, args)
 	end
-	local cmd = { "git", "--git-dir=" .. store }
-	if not bare then
-		table.insert(cmd, "--work-tree=" .. root)
+	if store then
+		return vim.list_extend({ "git", "--git-dir=" .. s.store }, args)
 	end
-	return vim.list_extend(cmd, args)
+	sync(root)
+	return vim.list_extend({ "git", "--git-dir=" .. s.shadow, "--work-tree=" .. root }, args)
 end
 
 function M.git(root, args, bare)
@@ -80,7 +122,13 @@ function M.root(dir)
 		if not store then
 			return nil, "This jj repo keeps no git store; only git-backed jj repos can be reviewed"
 		end
-		stores[jroot] = store
+		if not jjonly[jroot] then
+			local shadow, err = shadow_dir(jroot, store)
+			if not shadow then
+				return nil, err
+			end
+			jjonly[jroot] = { store = store, shadow = shadow }
+		end
 		return jroot
 	end
 	return nil, "Not in a git repository"
@@ -105,15 +153,9 @@ function M.rev(root, rev)
 	return vim.trim(sha)
 end
 
--- jj's working copy: @ (jj snapshots the files into it), and its parent, what git calls HEAD.
-local function jj_commit(root, rev)
-	local out = M.jj(root, { "log", "--no-graph", "-r", rev, "-T", 'commit_id ++ "\n"' })
-	return out and vim.split(vim.trim(out), "\n")[1] or nil
-end
-
 function M.head(root)
 	if M.jj_only(root) then
-		return jj_commit(root, "@-")
+		return sync(root, true) -- never stale: checks run right after `jj new`
 	end
 	local out = M.git(root, { "rev-parse", "HEAD" })
 	return out and vim.trim(out) or nil
@@ -121,20 +163,11 @@ end
 
 -- Tracked files differ from HEAD (untracked files do not move any committed line).
 function M.dirty(root)
-	if M.jj_only(root) then
-		return vim.trim(M.jj(root, { "log", "--no-graph", "-r", "@", "-T", "empty" }) or "true") == "false"
-	end
 	return vim.system(M.cmd(root, { "diff", "--quiet", "HEAD" })):wait().code ~= 0
 end
 
 -- What the background poll runs to notice the code changing, and how it reads HEAD from it.
 function M.tree_cmd(root)
-	if M.jj_only(root) then
-		return { "jj", "-R", root, "--color", "never", "log", "--no-graph", "-r", "@", "-T", 'commit_id ++ " " ++ parents.map(|c| c.commit_id()).join(",")' },
-			function(out)
-				return out:match("^%x+ (%x+)")
-			end
-	end
 	return M.cmd(root, { "status", "--porcelain=v2", "--branch", "-z" }), function(out)
 		return out:match("# branch%.oid (%x+)")
 	end
@@ -146,14 +179,6 @@ end
 -- Returns base sha and the spec actually used.
 function M.resolve_base(root, spec)
 	if spec == nil or spec == "" then
-		if M.jj_only(root) then
-			spec = M.dirty(root) and "HEAD" or "HEAD~1"
-			local sha = jj_commit(root, spec == "HEAD" and "@-" or "@--")
-			if not sha then
-				return nil, spec == "HEAD~1" and "No changes to review" or "no parent of @"
-			end
-			return sha, spec
-		end
 		local status = M.git(root, { "status", "--porcelain" })
 		spec = (status and status ~= "") and "HEAD" or "HEAD~1"
 		local sha, err = M.git(root, { "rev-parse", "--verify", "--quiet", spec .. "^{commit}" })
@@ -180,11 +205,6 @@ local STATUS = { A = "added", M = "modified", T = "modified", D = "deleted", R =
 -- Changed files, base -> working tree (untracked files included), or base -> `to` when given.
 -- Each: { path = new path, old_path = path at base, status = tuicr FileStatus }.
 function M.changed_files(root, base, to)
-	local untracked_too = not to
-	if not to and M.jj_only(root) then
-		to = jj_commit(root, "@") -- jj tracks new files itself: @ holds the working copy
-		untracked_too = false
-	end
 	local out, err = M.git(root, { "diff", "--name-status", "-z", "-M", base, to })
 	if not out then
 		return nil, err
@@ -201,7 +221,7 @@ function M.changed_files(root, base, to)
 			i = i + 2
 		end
 	end
-	local untracked = not untracked_too and "" or M.git(root, { "ls-files", "--others", "--exclude-standard", "-z" }) or ""
+	local untracked = to and "" or M.git(root, { "ls-files", "--others", "--exclude-standard", "-z" }) or ""
 	for _, path in ipairs(vim.split(untracked, "\0", { plain = true, trimempty = true })) do
 		table.insert(files, { status = "added", path = path })
 	end
@@ -275,7 +295,7 @@ function M.ensure_commit(root, sha, remote)
 	if has() then
 		return true
 	end
-	M.git(root, { "fetch", remote or "origin", sha })
+	M.git(root, { "fetch", remote or "origin", sha }, true)
 	return has() or nil, "commit " .. sha:sub(1, 8) .. " is not here and could not be fetched"
 end
 

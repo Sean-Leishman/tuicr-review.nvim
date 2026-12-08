@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# jj repos, colocated and not (git data only in .jj/repo/store/git): commits, uncommitted
-# work, one commit, live refresh, and an MR (fake glab). Needs jj, plus what smoke.sh needs.
+# jj repos, colocated, not colocated (git data only in .jj/repo/store/git), and a
+# `jj workspace add` workspace (no .git either): commits, uncommitted work, one commit, live
+# refresh, and an MR (fake glab). Needs jj, plus what smoke.sh needs.
 #   test/jj.sh            (KEEP=1 keeps the scratch dir)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -27,8 +28,13 @@ export PATH=$tmp/bin:$PATH GLAB_LOG=$tmp/glab.log MR_BASE=$base MR_HEAD=$head
 touch "$GLAB_LOG"
 
 status=0
-for mode in colocate no-colocate; do
-	jj git clone --"$mode" "$tmp/origin.git" "$tmp/$mode" >/dev/null 2>&1
+for mode in colocate no-colocate workspace; do
+	if [[ $mode == workspace ]]; then
+		# a second working copy of the colocated clone: .jj only, no .git
+		jj -R "$tmp/colocate" workspace add --name ws "$tmp/workspace" >/dev/null 2>&1
+	else
+		jj git clone --"$mode" "$tmp/origin.git" "$tmp/$mode" >/dev/null 2>&1
+	fi
 	cd "$tmp/$mode"
 	jj new main -m A >/dev/null 2>&1 && sed -i 's/^x3$/x30/' f.txt
 	jj new -m B >/dev/null 2>&1 && sed -i 's/^x7$/x70/' f.txt
