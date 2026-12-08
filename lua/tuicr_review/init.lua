@@ -450,10 +450,11 @@ local function render_panel()
 	end
 	if #S.commits > 1 then
 		add("")
-		add(("Commits %d  ( )"):format(#S.commits), "ReviewHeader")
+		add(("Commits %d  ( )  V+<CR> range"):format(#S.commits), "ReviewHeader")
 		add((S.view.commit and "  " or "● ") .. "all commits", S.view.commit == nil and "ReviewCurrent" or nil, { commit = 0 })
+		local range = S.view.commit and S.view.commit.range
 		for i, c in ipairs(S.commits) do
-			local current = S.view.commit == c
+			local current = S.view.commit == c or (range and i >= range[1] and i <= range[2])
 			add(("%s%s %s"):format(current and "● " or "  ", c.change or c.sha:sub(1, 8), c.subject), current and "ReviewCurrent" or nil, { commit = i })
 		end
 	end
@@ -533,11 +534,17 @@ local function set_winbars()
 	end
 	local per_file = counts()
 	local label
-	if S.view.commit then
+	if S.view.commit and S.view.commit.range then
+		local r = S.view.commit.range
+		label = ("commits %d-%d of %d"):format(r[1], r[2], #S.commits)
+	elseif S.view.commit then
 		local i = commit_index()
 		label = ("commit %s %d/%d"):format(S.view.commit.change or S.view.commit.sha:sub(1, 8), i, #S.commits)
 	else
-		label = S.mr and ("MR !%d"):format(S.mr.iid) or ("all %s"):format(#S.commits == 1 and "1 commit" or (#S.commits .. " commits"))
+		local n = #S.commits
+		label = S.mr and ("MR !%d"):format(S.mr.iid)
+			or (n == 0 and "uncommitted changes")
+			or ("all %s%s"):format(n == 1 and "1 commit" or (n .. " commits"), S.dirty and " + uncommitted" or "")
 	end
 	if S.view.since then
 		label = ("since %s %s"):format(S.view.since.label, S.view.since.sha:sub(1, 8))
@@ -1031,6 +1038,7 @@ local function on_tree_change(head)
 			end)
 		end
 	end
+	S.dirty = git.dirty(S.root)
 	if head ~= S.head then
 		S.head = head
 		if S.spec ~= "" and not S.spec:match("^HEAD") and not S.mr then
@@ -1065,8 +1073,6 @@ end
 
 -- Poll the working tree in the background: what git reports changed, HEAD, and when the
 -- review's files were last written (an already-changed file changing again).
-local TREE_CMD = { "status", "--porcelain=v2", "--branch", "-z" }
-
 local function tree_signature(status)
 	local sig = { status }
 	for _, f in ipairs(S.files) do
@@ -1082,7 +1088,8 @@ local function poll_tree()
 	end
 	S.polling = true
 	local review = S
-	vim.system(vim.list_extend({ "git", "-C", S.root }, TREE_CMD), { text = true }, function(r)
+	local cmd, head_of = git.tree_cmd(S.root)
+	vim.system(cmd, { text = true }, function(r)
 		vim.schedule(M.guard(function()
 			review.polling = false
 			if S ~= review or r.code ~= 0 then
@@ -1091,7 +1098,7 @@ local function poll_tree()
 			local sig = tree_signature(r.stdout)
 			if sig ~= S.tree then
 				S.tree = sig
-				on_tree_change(r.stdout:match("# branch%.oid (%x+)") or S.head)
+				on_tree_change(head_of(r.stdout) or S.head)
 			end
 		end))
 	end)
@@ -1210,6 +1217,7 @@ local function activate(buf)
 	end
 	if buf == S.panel_buf then
 		map("n", "<CR>", M.panel_select, "Open file, commit or thread")
+		map("x", "<CR>", M.panel_select_range, "Review the selected commits as one diff")
 	end
 	-- Enough to undo this even if the review's own state is lost (see leftovers()).
 	vim.b[buf].tuicr_review_ro = {
@@ -1398,11 +1406,17 @@ end
 
 -- Show the whole range (commit 0 / nil) or one commit of it. A commit's new side is a
 -- worktree at that commit, so its files are real and LSP works there as well.
-function M.select_commit(i)
+-- to: with i, a range of commits (i oldest .. to newest) seen as one diff, from just before
+-- the oldest to the newest, on a worktree at the newest.
+function M.select_commit(i, to)
 	if not S then
 		return
 	end
 	local c = (i and i > 0) and S.commits[i] or nil
+	if c and to and to > i and S.commits[to] then
+		local newest = S.commits[to]
+		c = { sha = newest.sha, parent = c.parent, change = newest.change, subject = newest.subject, range = { i, to } }
+	end
 	if c then
 		local wt, err, ours = git.worktree(S.root, c.sha)
 		if not wt then
@@ -1416,7 +1430,7 @@ function M.select_commit(i)
 			return notify(ferr, vim.log.levels.ERROR)
 		end
 		if #files == 0 then
-			return notify(("Commit %s changes no files"):format(c.change or c.sha:sub(1, 8)))
+			return notify(c.range and "Those commits change no files together" or ("Commit %s changes no files"):format(c.change or c.sha:sub(1, 8)))
 		end
 		vim.cmd("checktime")
 		S.view = { root = wt, base = c.parent, commit = c, files = files }
@@ -1720,7 +1734,9 @@ start = function(root, base, used, mr)
 	}
 	S.view = { root = root, base = base, files = files }
 	S.head = git.head(root)
-	S.tree = tree_signature(git.git(root, TREE_CMD) or "") -- what later changes are measured from
+	S.dirty = git.dirty(root)
+	local tree_cmd = git.tree_cmd(root)
+	S.tree = tree_signature(vim.system(tree_cmd, { text = true }):wait().stdout or "") -- later changes are measured from this
 	session.add_version(path, S.head, base)
 	if popup_mode() then
 		popup_report(path)
@@ -2933,6 +2949,23 @@ function M.graph()
 			goto_thread({ path = n.path, side = "new", start_line = n.row + 1, end_line = n.row + 1, commit = commit })
 		end
 	end, { buffer = buf })
+end
+
+-- Visual rows over the panel's commit list, then <CR>: those commits as one diff.
+function M.panel_select_range()
+	local a, b = vim.fn.line("v"), vim.fn.line(".")
+	vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
+	local picked = {}
+	for row = math.min(a, b), math.max(a, b) do
+		local info = S and S.panel_rows[row]
+		if info and info.commit and info.commit > 0 then
+			table.insert(picked, info.commit)
+		end
+	end
+	if #picked == 0 then
+		return notify("Select rows in the commit list")
+	end
+	M.select_commit(math.min(unpack(picked)), math.max(unpack(picked)))
 end
 
 function M.panel_select()
