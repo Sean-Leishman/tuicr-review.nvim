@@ -11,6 +11,7 @@ Code review in Neovim for agent-written diffs and GitLab merge requests.
   `tuicr review add`, and the replies appear in the thread within a second.
 - **Notes to GitLab:** the same comments go to the MR as draft notes (the drafts gitlab.nvim
   and the web UI show) and are published as one review. Reply to and resolve GitLab threads in place.
+- **Notes to GitHub:** the same on a PR, through your pending review, submitted as one review.
 - **One commit at a time:** step through the commits of the range, each with LSP.
 - **jj:** colocated or not. Revsets work (`master@origin`, `trunk()`, change ids), commits are
   listed by change id, and an MR is checked out with `jj new`. A working copy without a
@@ -82,7 +83,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `R` | Reload comments and GitLab threads | (`:e`) |
 | `<Tab>` / `<S-Tab>` | Next / previous pane: panel, old, new | `<Tab>` |
 | `;S` | Send unsent comments to Claude | |
-| `;P` | Publish your comments to the GitLab MR | (`:submit`) |
+| `;P` | Publish your comments to the GitLab MR or GitHub PR | (`:submit`) |
 | `q` | Close the review | (`:q`) |
 | `?` | Help: keys by section and the main commands (also `:ReviewHelp`) | `?` |
 
@@ -97,7 +98,7 @@ Outside a review, these global maps open one or act on the open one:
 | Key | Command | |
 |---|---|---|
 | `<leader>co` | `:Review [rev]` | Review the working tree against HEAD (or HEAD~1 when clean), or against the merge base with `rev` |
-| `<leader>cm` | `:ReviewMR [iid]` | Review a GitLab MR against its own base; without `iid` a picker (Telescope with a preview when installed; `<C-s>` cycles all open / waiting for your review / opened by you); also `:Review !iid` |
+| `<leader>cm` | `:ReviewMR [iid]` | Review a GitLab MR or GitHub PR against its own base; without `iid` a picker (Telescope with a preview when installed; `<C-s>` cycles all open / waiting for your review / opened by you); also `:Review !iid` (`#iid` too) |
 | `<leader>cc` `cf` `cg` `cd` | `:ReviewComment` `:ReviewFile` `:ReviewNote` `:ReviewDelete` | Comment on line / file / review, delete |
 | `<leader>cs` `cP` | `:ReviewSend` `:ReviewPublish` | Send to Claude, publish to GitLab |
 | `<leader>cn` `cp` `cq` | | Next / previous file, close |
@@ -138,6 +139,8 @@ Key names are the ones in `require("tuicr_review").config`.
   prompt, so without it sending does nothing. `TUICR_UI=nvim tuicr-popup [base|!iid]` opens this
   review in a tmux window and sends the comments when nvim exits; the `/tuicr` Claude Code mod uses it.
 - For GitLab: [`glab`](https://gitlab.com/gitlab-org/cli), authenticated (`glab auth login`)
+- For GitHub: [`gh`](https://cli.github.com), authenticated (`gh auth login`). A repo whose
+  `origin` is on github.com is reviewed against GitHub, any other against GitLab.
 - Optional: jj (colocated repos), tmux
 - For `;g` and `:ReviewDiagram`: [mermaid-ascii](https://github.com/AlexanderGrooff/mermaid-ascii)
   (without it you get the mermaid source). `;g` also needs a treesitter parser for the language
@@ -223,6 +226,13 @@ replies, alignment, reviewed marks, deletion, the commit view, replies, resolve 
 Run it after upgrading tuicr or Neovim.
 
 ## Limitations
+
+- GitHub: drafts are your pending review, and publishing submits it as one review (a comment,
+  not an approval). GitHub takes lines only inside the PR diff's hunks; anything else (a line
+  outside them, a comment made on one commit, a review note) goes into the review's body,
+  quoting where it was. That body is kept in nvim until you publish, since GitHub will not
+  edit a pending review's body. Conversation-tab comments have no threads: `a` on one posts a
+  new one. Only the first 100 threads (50 comments each) load.
 
 - Comments made before comments kept their lines (December 2026) stay on their line number.
 - In the range view the new side is the working tree; a range that does not end at your
