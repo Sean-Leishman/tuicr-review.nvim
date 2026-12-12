@@ -1,6 +1,5 @@
 -- Merge request picker: Telescope with a preview when it is installed, else vim.ui.select.
 -- <C-s> cycles the list: all open MRs, MRs waiting for your review, MRs you opened.
-local gitlab = require("tuicr_review.gitlab")
 local threads = require("tuicr_review.threads")
 
 local M = {}
@@ -92,19 +91,19 @@ function M.select(items, opts, on_choice)
 end
 
 -- Calls on_choice(mr) with the list entry of the chosen MR.
-function M.pick_mr(root, on_choice)
+function M.pick_mr(root, forge, on_choice)
 	local scope = 1
 	local me
 	local function load()
 		local name = SCOPES[scope][1]
 		if name == "review" and not me then
-			me = gitlab.me(root)
+			me = forge.me(root)
 		end
 		vim.notify("Loading " .. SCOPES[scope][2] .. " ...", vim.log.levels.INFO, { title = "review" })
 		vim.cmd.redraw()
-		local list, err = gitlab.list(root, name, me)
+		local list, err = forge.list(root, name, me)
 		if not list then
-			vim.notify("GitLab: " .. err, vim.log.levels.ERROR, { title = "review" })
+			vim.notify(forge.name .. ": " .. err, vim.log.levels.ERROR, { title = "review" })
 		end
 		return list or {}
 	end
@@ -118,7 +117,7 @@ function M.pick_mr(root, on_choice)
 		return M.select(list, {
 			prompt = "Review merge request",
 			format_item = function(mr)
-				return ("!%d %s (@%s) %s → %s %s"):format(mr.iid, mr.title, mr.author.username, mr.source_branch, mr.target_branch, flags(mr))
+				return ("%s%d %s (@%s) %s → %s %s"):format(forge.mark, mr.iid, mr.title, mr.author.username, mr.source_branch, mr.target_branch, flags(mr))
 			end,
 		}, function(mr)
 			if mr then
@@ -148,7 +147,7 @@ function M.pick_mr(root, on_choice)
 					ordinal = ("!%d %s %s %s %s"):format(mr.iid, mr.title, mr.author.username, mr.source_branch, mr.target_branch),
 					display = function()
 						return displayer({
-							{ "!" .. mr.iid, "Number" },
+							{ forge.mark .. mr.iid, "Number" },
 							mr.title,
 							{ "@" .. mr.author.username, "Comment" },
 							{ flags(mr), "Special" },

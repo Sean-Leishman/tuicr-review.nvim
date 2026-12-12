@@ -5,7 +5,7 @@ local git = require("tuicr_review.git")
 
 local M = {}
 
-M.remote = "origin"
+M.name, M.mark, M.remote = "GitLab", "!", "origin"
 
 local function api_args(method, path, body)
 	local args = { "glab", "api", "--method", method, path }
@@ -368,8 +368,32 @@ function M.publish_all(root, mr)
 	return M.api(root, "POST", mr_path(mr, "/draft_notes/bulk_publish"))
 end
 
-function M.discussions(root, mr)
-	return M.api(root, "GET", mr_path(mr, "/discussions?per_page=100"))
+-- Threads, drafts, reactions and you (me: your username when known), in parallel; cb(got)
+-- once all are back, with got.<name> and got.<name>_err.
+function M.load_remote(root, mr, me, cb)
+	local got, waiting = {}, 4
+	local function back(name)
+		return function(v, err)
+			got[name], got[name .. "_err"] = v, err
+			waiting = waiting - 1
+			if waiting == 0 then
+				cb(got)
+			end
+		end
+	end
+	if me then
+		back("me")({ username = me })
+	else
+		M.api_async(root, "GET", "user", nil, back("me"))
+	end
+	M.reactions_async(root, mr, back("reactions"))
+	M.api_async(root, "GET", mr_path(mr, "/discussions?per_page=100"), nil, back("discussions"))
+	M.api_async(root, "GET", mr_path(mr, "/draft_notes?per_page=100"), nil, back("drafts"))
+end
+
+-- The MR's pushed versions, newest first.
+function M.versions(root, mr)
+	return M.api(root, "GET", mr_path(mr, "/versions"))
 end
 
 -- Replies and resolving act on the MR straight away; only new comments go through drafts.

@@ -7,9 +7,17 @@
 local git = require("tuicr_review.git")
 local session = require("tuicr_review.session")
 local gitlab = require("tuicr_review.gitlab")
+local github = require("tuicr_review.github")
 local threads = require("tuicr_review.threads")
 local picker = require("tuicr_review.picker")
 local markdown = require("tuicr_review.markdown")
+
+-- The forge of the repo under review, from its remote's host: GitHub for github.com, else GitLab.
+local forge = gitlab
+local function use_forge(root)
+	local url = git.git(root, { "remote", "get-url", gitlab.remote }, true) or ""
+	forge = url:find("github%.com[:/]") and github or gitlab
+end
 
 local M = {}
 local ns = vim.api.nvim_create_namespace("tuicr_review")
@@ -432,9 +440,9 @@ local function render_panel()
 		rows[#lines] = row_info
 	end
 	if S.mr then
-		add(("MR !%d %s"):format(S.mr.iid, S.mr.title or ""), "ReviewHeader")
+		add(("MR %s%d %s"):format(forge.mark, S.mr.iid, S.mr.title or ""), "ReviewHeader")
 		add(("@%s %s → %s"):format(S.mr.author or "?", S.mr.source_branch or "?", S.mr.target_branch or "?"), "ReviewMeta")
-		add(("↗ open !%d in GitLab"):format(S.mr.iid), "ReviewLink", { url = S.mr.web_url })
+		add(("↗ open %s%d in %s"):format(forge.mark, S.mr.iid, forge.name), "ReviewLink", { url = S.mr.web_url })
 		local reactions = threads.reaction_text(S.mr_reactions)
 		if reactions ~= "" then
 			add(reactions)
@@ -542,7 +550,7 @@ local function set_winbars()
 		label = ("commit %s %d/%d"):format(S.view.commit.change or S.view.commit.sha:sub(1, 8), i, #S.commits)
 	else
 		local n = #S.commits
-		label = S.mr and ("MR !%d"):format(S.mr.iid)
+		label = S.mr and ("MR %s%d"):format(forge.mark, S.mr.iid)
 			or (n == 0 and "uncommitted changes")
 			or ("all %s%s"):format(n == 1 and "1 commit" or (n .. " commits"), S.dirty and " + uncommitted" or "")
 	end
@@ -868,26 +876,13 @@ local function load_remote(done)
 	if not (S and S.mr) then
 		return done()
 	end
-	local review, mr, root = S, S.mr, S.root
-	local got, waiting = {}, 4
-	local function back(name)
-		return function(v, err)
-			got[name], got[name .. "_err"] = v, err
-			waiting = waiting - 1
-			if waiting == 0 and S == review then
-				apply_remote(got)
-				done()
-			end
+	local review = S
+	forge.load_remote(S.root, S.mr, S.me, function(got)
+		if S == review then
+			apply_remote(got)
+			done()
 		end
-	end
-	if S.me then
-		back("me")({ username = S.me })
-	else
-		gitlab.api_async(root, "GET", "user", nil, back("me"))
-	end
-	gitlab.reactions_async(root, mr, back("reactions"))
-	gitlab.api_async(root, "GET", ("projects/%d/merge_requests/%d/discussions?per_page=100"):format(mr.project_id, mr.iid), nil, back("discussions"))
-	gitlab.api_async(root, "GET", ("projects/%d/merge_requests/%d/draft_notes?per_page=100"):format(mr.project_id, mr.iid), nil, back("drafts"))
+	end)
 end
 
 -- Turn what load_remote fetched into threads.
@@ -922,7 +917,7 @@ apply_remote = function(got)
 	S.mr_reactions = reactions.mr
 	local discussions = got.discussions
 	if not discussions then
-		notify("GitLab: " .. tostring(got.discussions_err), vim.log.levels.WARN)
+		notify(forge.name .. ": " .. tostring(got.discussions_err), vim.log.levels.WARN)
 	end
 	for _, d in ipairs(discussions or {}) do
 		local notes = vim.tbl_filter(function(n)
@@ -1020,7 +1015,7 @@ local function refresh(with_remote)
 			c.commit = S.meta.commit[c.id]
 		end
 		S.comments, S.delivered = list, session.delivered()
-		S.gl = gitlab.load(S.session)
+		S.gl = forge.load(S.session)
 		render()
 		if with_remote == true then
 			load_remote(render)
@@ -1480,9 +1475,9 @@ function M.versions()
 		end
 	end
 	if S.mr then
-		local vs, err = gitlab.api(S.root, "GET", ("projects/%d/merge_requests/%d/versions"):format(S.mr.project_id, S.mr.iid))
+		local vs, err = forge.versions(S.root, S.mr)
 		if not vs then
-			notify("GitLab: " .. err, vim.log.levels.WARN)
+			notify(forge.name .. ": " .. err, vim.log.levels.WARN)
 		end
 		for i, v in ipairs(vs or {}) do -- newest first
 			add_version({ sha = v.head_commit_sha, base = v.base_commit_sha, at = v.created_at, label = "MR v" .. (#vs - i + 1) })
@@ -1511,7 +1506,7 @@ function M.versions()
 end
 
 function M.since(v)
-	local ok, err = git.ensure_commit(S.root, v.sha, gitlab.remote)
+	local ok, err = git.ensure_commit(S.root, v.sha, forge.remote)
 	if not ok then
 		return notify(err, vim.log.levels.ERROR)
 	end
@@ -1529,7 +1524,7 @@ local function show_made(t)
 	if not (m and m.head) then
 		return notify("Not known what this was made on (made before the plugin kept that)")
 	end
-	local ok, err = git.ensure_commit(S.root, m.head, gitlab.remote)
+	local ok, err = git.ensure_commit(S.root, m.head, forge.remote)
 	if not ok then
 		return notify(err, vim.log.levels.ERROR)
 	end
@@ -1641,7 +1636,7 @@ local start
 
 function M.open(spec)
 	spec = vim.trim(spec or "")
-	local iid = spec:match("^!(%d+)$")
+	local iid = spec:match("^[!#](%d+)$")
 	if iid then
 		return M.open_mr(iid)
 	end
@@ -1662,23 +1657,24 @@ function M.open_mr(iid)
 	if not root then
 		return fail(rerr)
 	end
+	use_forge(root)
 	if not iid or iid == "" then
-		return picker.pick_mr(root, function(mr)
+		return picker.pick_mr(root, forge, function(mr)
 			M.open_mr(tostring(mr.iid))
 		end)
 	end
-	notify(("Fetching MR !%s ..."):format(iid))
+	notify(("Fetching MR %s%s ..."):format(forge.mark, iid))
 	vim.cmd.redraw()
-	local fetch = gitlab.fetch(root, iid) -- runs while the MR's details load
-	local mr, err = gitlab.get(root, iid)
+	local fetch = forge.fetch(root, iid) -- runs while the MR's details load
+	local mr, err = forge.get(root, iid)
 	local fetched = fetch:wait()
 	if not mr then
-		return fail("GitLab: " .. err)
+		return fail(forge.name .. ": " .. err)
 	end
 	if fetched.code ~= 0 then
 		return fail("git fetch: " .. vim.trim(fetched.stderr or ""))
 	end
-	local ok, cerr = gitlab.checkout(root, mr)
+	local ok, cerr = forge.checkout(root, mr)
 	if not ok then
 		return fail(cerr)
 	end
@@ -1687,6 +1683,7 @@ function M.open_mr(iid)
 end
 
 start = function(root, base, used, mr)
+	use_forge(root)
 	local verr = session.check_version()
 	if verr then
 		return fail(verr)
@@ -1705,10 +1702,10 @@ start = function(root, base, used, mr)
 		return fail(serr)
 	end
 
-	local gl = gitlab.load(path)
+	local gl = forge.load(path)
 	if mr then
 		gl.mr = mr
-		gitlab.save(path, gl)
+		forge.save(path, gl)
 	elseif gl.mr and git.head(root) == gl.mr.diff_refs.head_sha then
 		mr = gl.mr -- reviewed as an MR before and still at its head
 	end
@@ -2239,16 +2236,16 @@ local function delete_from(list)
 	local function del(n)
 		local p = S.gl.posted[n.id]
 		if p then -- a draft on GitLab, not published yet: or the next publish posts it
-			local _, err = gitlab.delete_draft(S.root, S.mr, p.draft_id)
+			local _, err = forge.delete_draft(S.root, S.mr, p.draft_id)
 			if err then
-				return notify("GitLab: " .. err .. " (comment kept)", vim.log.levels.ERROR)
+				return notify(forge.name .. ": " .. err .. " (comment kept)", vim.log.levels.ERROR)
 			end
 			for id, q in pairs(S.gl.posted) do -- replies that went up in the same draft
 				if q.draft_id == p.draft_id then
 					S.gl.posted[id] = nil
 				end
 			end
-			gitlab.save(S.session, S.gl)
+			forge.save(S.session, S.gl)
 		end
 		session.delete(S.session, n.id, function(_, err)
 			if err then
@@ -2280,13 +2277,13 @@ end
 
 local function reply_to(t)
 	if t.draft then
-		return notify("A GitLab draft: publish it first, or edit it in GitLab")
+		return notify(("A %s draft: publish it first, or edit it in %s"):format(forge.name, forge.name))
 	end
 	input("reply", function(text)
 		if t.id then -- a GitLab thread, or your comment published as one
-			local _, err = gitlab.reply(S.root, S.mr, t.id, text)
+			local _, err = forge.reply(S.root, S.mr, t.id, text)
 			if err then
-				return notify("GitLab: " .. err, vim.log.levels.ERROR)
+				return notify(forge.name .. ": " .. err, vim.log.levels.ERROR)
 			end
 			return refresh(true)
 		end
@@ -2302,11 +2299,11 @@ local function resolve(t)
 	S.folded[t.key] = nil
 	if t.id then
 		if not t.resolvable then
-			return notify("GitLab does not let this thread be resolved")
+			return notify(forge.name .. " does not let this thread be resolved")
 		end
-		local _, err = gitlab.resolve(S.root, S.mr, t.id, not t.resolved)
+		local _, err = forge.resolve(S.root, S.mr, t.id, not t.resolved)
 		if err then
-			return notify("GitLab: " .. err, vim.log.levels.ERROR)
+			return notify(forge.name .. ": " .. err, vim.log.levels.ERROR)
 		end
 		return refresh(true)
 	end
@@ -2344,9 +2341,9 @@ end
 local function edit_note(item, text)
 	local n, t = item.note, item.thread
 	if not n.id then -- a reply you posted on GitLab
-		local _, err = gitlab.edit_note(S.root, S.mr, n.note_id, text)
+		local _, err = forge.edit_note(S.root, S.mr, n.note_id, text)
 		if err then
-			return notify("GitLab: " .. err, vim.log.levels.ERROR)
+			return notify(forge.name .. ": " .. err, vim.log.levels.ERROR)
 		end
 		return refresh(true)
 	end
@@ -2355,20 +2352,20 @@ local function edit_note(item, text)
 		if not t.note_id then
 			return notify("Not found on GitLab yet: press R and try again", vim.log.levels.WARN)
 		end
-		local _, err = gitlab.edit_note(S.root, S.mr, t.note_id, swap(t.gl_body, n.body, text))
+		local _, err = forge.edit_note(S.root, S.mr, t.note_id, swap(t.gl_body, n.body, text))
 		if err then
-			return notify("GitLab: " .. err, vim.log.levels.ERROR)
+			return notify(forge.name .. ": " .. err, vim.log.levels.ERROR)
 		end
 	elseif posted then -- still a GitLab draft
 		local body
-		for _, d in ipairs(gitlab.drafts(S.root, S.mr) or {}) do
+		for _, d in ipairs(forge.drafts(S.root, S.mr) or {}) do
 			if d.id == posted.draft_id then
 				body = d.note
 			end
 		end
-		local _, err = gitlab.edit_draft(S.root, S.mr, posted.draft_id, swap(body, n.body, text))
+		local _, err = forge.edit_draft(S.root, S.mr, posted.draft_id, swap(body, n.body, text))
 		if err then
-			return notify("GitLab: " .. err, vim.log.levels.ERROR)
+			return notify(forge.name .. ": " .. err, vim.log.levels.ERROR)
 		end
 	end
 	local ok, err = session.set_content(S.session, n.id, text)
@@ -2418,9 +2415,9 @@ local function react_to(note_id)
 		if not e then
 			return
 		end
-		local _, err = gitlab.toggle_award(S.root, S.mr, note_id, e[1], S.me)
+		local _, err = forge.toggle_award(S.root, S.mr, note_id, e[1], S.me)
 		if err then
-			return notify("GitLab: " .. err, vim.log.levels.ERROR)
+			return notify(forge.name .. ": " .. err, vim.log.levels.ERROR)
 		end
 		refresh(true)
 	end)
@@ -2765,9 +2762,9 @@ function M.upvote()
 	if not S.mr then
 		return notify("Not reviewing a merge request (:ReviewMR)")
 	end
-	local _, err = gitlab.toggle_award(S.root, S.mr, nil, "thumbsup", S.me or gitlab.me(S.root))
+	local _, err = forge.toggle_award(S.root, S.mr, nil, "thumbsup", S.me or forge.me(S.root))
 	if err then
-		return notify("GitLab: " .. err, vim.log.levels.ERROR)
+		return notify(forge.name .. ": " .. err, vim.log.levels.ERROR)
 	end
 	refresh(true)
 end
@@ -3023,7 +3020,7 @@ local HELP = {
 	{ "Navigation", { "next_hunk", "prev_hunk", "next_file", "prev_file", "next_comment", "prev_comment", "next_commit", "prev_commit", "versions", "made", "focus_next", "focus_prev" } },
 	{ "Comments", { "comment", "file_comment", "note", "thread", "reply", "edit", "delete", "fold", "fold_all", "threads", "open_links" } },
 	{ "Review", { "layout", "reviewed", "graph", "refresh", "send", "close", "help" } },
-	{ "GitLab", { "publish", "resolve", "react", "upvote" } },
+	{ "GitLab and GitHub", { "publish", "resolve", "react", "upvote" } },
 }
 
 function M.help()
@@ -3132,30 +3129,31 @@ function M.send()
 end
 
 -- Post your unposted comments to the MR as drafts, then publish every draft you have on it
--- (also ones made in gitlab.nvim or the web UI) as one review. Agent replies stay local.
+-- (also ones made in forge.nvim or the web UI) as one review. Agent replies stay local.
 function M.publish()
 	if not need_review() then
 		return
 	end
 	local root = S.root
 	if not S.mr then
-		local mr, err = gitlab.for_head(root)
+		local mr, err = forge.for_head(root)
 		if not mr then
-			return notify("GitLab: " .. err .. " (use :ReviewMR)", vim.log.levels.WARN)
+			return notify(forge.name .. ": " .. err .. " (use :ReviewMR)", vim.log.levels.WARN)
 		end
 		S.mr, S.gl.mr = mr, mr
-		gitlab.save(S.session, S.gl)
+		forge.save(S.session, S.gl)
 	else
-		local fresh = gitlab.get(root, S.mr.iid) -- the MR may have moved on since you opened it
+		local fresh = forge.get(root, S.mr.iid) -- the MR may have moved on since you opened it
 		if fresh then
 			S.mr, S.gl.mr = fresh, fresh
-			gitlab.save(S.session, S.gl)
+			forge.save(S.session, S.gl)
 		end
 	end
 	local mr = S.mr
 	if git.head(root) ~= mr.diff_refs.head_sha then
 		return notify(
-			("MR !%d head is %s but you have %s checked out: run :ReviewMR %d to update"):format(
+			("MR %s%d head is %s but you have %s checked out: run :ReviewMR %d to update"):format(
+				forge.mark,
 				mr.iid,
 				mr.diff_refs.head_sha:sub(1, 8),
 				(git.head(root) or "?"):sub(1, 8),
@@ -3220,10 +3218,11 @@ function M.publish()
 	if #pending == 0 and others == 0 then
 		return notify("Nothing to publish")
 	end
-	local msg = ("Publish to MR !%d: %d comment(s)%s?"):format(
+	local msg = ("Publish to MR %s%d: %d comment(s)%s?"):format(
+		forge.mark,
 		mr.iid,
 		#pending,
-		others > 0 and (" plus %d draft(s) already on GitLab"):format(others) or ""
+		others > 0 and (" plus %d draft(s) already on %s"):format(others, forge.name) or ""
 	)
 	if vim.fn.confirm(msg, "&Publish\n&Cancel", 2) ~= 1 then
 		return
@@ -3232,25 +3231,25 @@ function M.publish()
 	for _, f in ipairs(S.files) do
 		files[f.path] = f
 	end
-	local failures = gitlab.post(root, mr, pending, files, function(c, draft_id)
+	local failures = forge.post(root, mr, pending, files, function(c, draft_id)
 		for _, id in ipairs(vim.list_extend({ c.id }, c.also or {})) do
 			S.gl.posted[id] = { draft_id = draft_id, published = false }
 		end
-		gitlab.save(S.session, S.gl)
+		forge.save(S.session, S.gl)
 	end)
-	local _, perr = gitlab.publish_all(root, mr)
+	local _, perr = forge.publish_all(root, mr)
 	if perr then
 		table.insert(failures, "publish: " .. perr)
 	else
 		for _, p in pairs(S.gl.posted) do
 			p.published = true
 		end
-		gitlab.save(S.session, S.gl)
+		forge.save(S.session, S.gl)
 	end
 	if #failures > 0 then
 		notify("Some comments did not publish:\n" .. table.concat(failures, "\n"), vim.log.levels.ERROR)
 	else
-		notify(("Published to MR !%d: %s"):format(mr.iid, mr.web_url or ""))
+		notify(("Published to MR %s%d: %s"):format(forge.mark, mr.iid, mr.web_url or ""))
 	end
 	refresh(true)
 end
