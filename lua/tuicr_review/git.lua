@@ -48,14 +48,16 @@ local function sync(root, force)
 		return s.head
 	end
 	s.at = now
-	local out = run({ "jj", "-R", root, "--ignore-working-copy", "--color", "never", "log", "--no-graph", "-r", "@-", "-T", 'commit_id ++ "\n"' })
+	-- the first parent, as git's HEAD would be for a merge
+	local out = run({ "jj", "-R", root, "--ignore-working-copy", "--color", "never", "log", "--no-graph", "-r", "@", "-T", 'parents.map(|c| c.commit_id()).join("\n") ++ "\n"' })
 	local sha = out and vim.split(vim.trim(out), "\n")[1]
 	if sha and sha ~= "" and sha ~= s.head then
-		run({ "git", "--git-dir=" .. s.shadow, "update-ref", "--no-deref", "HEAD", sha })
-		run({ "git", "--git-dir=" .. s.shadow, "read-tree", sha })
-		-- stat data, so later diffs read only the files that changed (exit 1: some did)
-		vim.system({ "git", "--git-dir=" .. s.shadow, "--work-tree=" .. root, "update-index", "-q", "--refresh" }):wait()
-		s.head = sha
+		-- recorded only once both took, so a failed sync (index lock) is retried next time
+		if run({ "git", "--git-dir=" .. s.shadow, "update-ref", "--no-deref", "HEAD", sha }) and run({ "git", "--git-dir=" .. s.shadow, "read-tree", sha }) then
+			-- stat data, so later diffs read only the files that changed (exit 1: some did)
+			vim.system({ "git", "--git-dir=" .. s.shadow, "--work-tree=" .. root, "update-index", "-q", "--refresh" }):wait()
+			s.head = sha
+		end
 	end
 	return s.head
 end
@@ -146,7 +148,8 @@ function M.rev(root, rev)
 			return nil, ("%s is %d commits in jj; give a single revision"):format(rev, #ids)
 		end
 	end
-	local sha, err = M.git(root, { "rev-parse", "--verify", "--quiet", rev .. "^{commit}" })
+	-- on jj's store in a jj-only repo: the shadow has no refs
+	local sha, err = M.git(root, { "rev-parse", "--verify", "--quiet", rev .. "^{commit}" }, true)
 	if not sha then
 		return nil, ("Unknown revision %s%s"):format(rev, (err and err ~= "") and (": " .. err) or "")
 	end
@@ -164,6 +167,11 @@ end
 -- Tracked files differ from HEAD (untracked files do not move any committed line).
 function M.dirty(root)
 	return vim.system(M.cmd(root, { "diff", "--quiet", "HEAD" })):wait().code ~= 0
+end
+
+-- Anything not committed, new files included (for saying so, not for line numbers).
+function M.uncommitted(root)
+	return vim.trim(M.git(root, { "status", "--porcelain" }) or "") ~= ""
 end
 
 -- What the background poll runs to notice the code changing, and how it reads HEAD from it.

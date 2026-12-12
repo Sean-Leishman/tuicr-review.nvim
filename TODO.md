@@ -51,7 +51,7 @@ copy (tuicr 0.30, sessions by path) differs.
 - [x] Local replies: a comment at the same anchor, which is how agents reply too.
 - [x] Threads drawn as blocks: author, relative time, badges, wrapped body, indented replies
   with a connector, user / agent / GitLab highlight groups.
-- [x] `za` folds a thread (resolved ones start folded); `m`/`M` jump between threads.
+- [x] `o` folds a thread (`O` all of them) (resolved ones start folded); `m`/`M` jump between threads.
 - [x] Review-level threads in the panel and in `;t`.
 - [x] Agent comments marked `ai-generated`.
 

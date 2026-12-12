@@ -29,7 +29,7 @@ end
 -- The diagram as text lines, or nil and why not (lines too).
 function M.ascii(src)
 	if vim.fn.executable("mermaid-ascii") == 0 then
-		return nil, "mermaid-ascii is not on PATH: https://github.com/AlexanderGrooff/mermaid-ascii"
+		return nil, { "mermaid-ascii is not on PATH: https://github.com/AlexanderGrooff/mermaid-ascii" }
 	end
 	local r = vim.system({ "mermaid-ascii", "-f", "-" }, { stdin = table.concat(src, "\n") .. "\n", text = true }):wait()
 	if r.code ~= 0 then
