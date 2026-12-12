@@ -360,6 +360,10 @@ function M.create_draft(root, mr, body)
 	return M.api(root, "POST", mr_path(mr, "/draft_notes"), body)
 end
 
+function M.delete_draft(root, mr, draft_id)
+	return M.api(root, "DELETE", mr_path(mr, "/draft_notes/" .. draft_id))
+end
+
 function M.publish_all(root, mr)
 	return M.api(root, "POST", mr_path(mr, "/draft_notes/bulk_publish"))
 end

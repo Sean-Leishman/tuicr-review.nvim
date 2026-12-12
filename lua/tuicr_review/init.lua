@@ -745,6 +745,7 @@ local function follow_code(list)
 					end
 				end
 				if best then
+					t.stored = t.stored or { t.start_line, t.end_line } -- where replies are kept, so they stay in the thread
 					t.start_line, t.end_line = best, best + n - 1
 				else
 					t.outdated = true
@@ -1038,7 +1039,7 @@ local function on_tree_change(head)
 			end)
 		end
 	end
-	S.dirty = git.dirty(S.root)
+	S.dirty = git.uncommitted(S.root)
 	if head ~= S.head then
 		S.head = head
 		if S.spec ~= "" and not S.spec:match("^HEAD") and not S.mr then
@@ -1047,15 +1048,15 @@ local function on_tree_change(head)
 		S.commits = git.commits(S.root, S.base, head) or {}
 		session.add_version(S.session, head, S.base)
 	end
-	if S.view.commit or S.view.at then
-		return render() -- a commit, or the code as it was: fixed in time
-	end
 	local files = git.changed_files(S.root, S.base)
 	if not files or #files == 0 then
 		return render()
 	end
 	S.files = files
 	session.ensure(S.session, S.root, S.base, files)
+	if S.view.commit or S.view.at then
+		return render() -- a commit, or the code as it was: fixed in time
+	end
 	local path = cur_file() and cur_file().path
 	if S.view.since then
 		S.view.files = M.since_files(S.view.since) or S.view.files
@@ -1345,9 +1346,12 @@ function M.open_file(i, keep)
 		S.new_buf = scratch("review://deleted/" .. f.path, {}, ft)
 		vim.api.nvim_win_set_buf(S.new_win, S.new_buf)
 	else
-		vim.api.nvim_win_call(S.new_win, function()
-			vim.cmd.edit(vim.fn.fnameescape(S.view.root .. "/" .. f.path))
-		end)
+		local file = vim.fs.normalize(S.view.root .. "/" .. f.path)
+		if vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(S.new_win)) ~= file then
+			vim.api.nvim_win_call(S.new_win, function()
+				vim.cmd.edit(vim.fn.fnameescape(file))
+			end)
+		end
 		S.new_buf = vim.api.nvim_win_get_buf(S.new_win)
 	end
 	style(S.new_win, "new")
@@ -1734,7 +1738,7 @@ start = function(root, base, used, mr)
 	}
 	S.view = { root = root, base = base, files = files }
 	S.head = git.head(root)
-	S.dirty = git.dirty(root)
+	S.dirty = git.uncommitted(root)
 	local tree_cmd = git.tree_cmd(root)
 	S.tree = tree_signature(vim.system(tree_cmd, { text = true }):wait().stdout or "") -- later changes are measured from this
 	session.add_version(path, S.head, base)
@@ -2233,6 +2237,19 @@ local function delete_from(list)
 		return notify("None of your unpublished comments here")
 	end
 	local function del(n)
+		local p = S.gl.posted[n.id]
+		if p then -- a draft on GitLab, not published yet: or the next publish posts it
+			local _, err = gitlab.delete_draft(S.root, S.mr, p.draft_id)
+			if err then
+				return notify("GitLab: " .. err .. " (comment kept)", vim.log.levels.ERROR)
+			end
+			for id, q in pairs(S.gl.posted) do -- replies that went up in the same draft
+				if q.draft_id == p.draft_id then
+					S.gl.posted[id] = nil
+				end
+			end
+			gitlab.save(S.session, S.gl)
+		end
 		session.delete(S.session, n.id, function(_, err)
 			if err then
 				notify("tuicr: " .. err, vim.log.levels.ERROR)
@@ -2274,7 +2291,8 @@ local function reply_to(t)
 			return refresh(true)
 		end
 		local first = t.key:match("^t:(.+)") -- local threads are keyed by their first comment
-		add({ file = t.path, line = t.start_line, end_line = t.end_line, side = t.side, commit = t.commit, parent = first }, text)
+		local lines = t.stored or { t.start_line, t.end_line }
+		add({ file = t.path, line = lines[1], end_line = lines[2], side = t.side, commit = t.commit, parent = first }, text)
 	end, nil, t)
 end
 
@@ -3029,6 +3047,7 @@ function M.help()
 		"",
 		"Everywhere",
 		"  <C-w>h/l  Move between panes",
+		"  j / k     Past the last / first line, the next / previous file",
 		"  gd K gr   LSP as usual (the diff windows are read-only)",
 		"  panel     <CR> opens the file, commit or thread under the cursor",
 		"",
@@ -3080,6 +3099,9 @@ function M.send()
 	local launcher = vim.fn.exepath("tuicr-popup")
 	if launcher == "" then
 		launcher = vim.fn.expand("~/.local/scripts/tuicr-popup")
+	end
+	if vim.fn.executable(launcher) ~= 1 then
+		return notify("tuicr-popup is not installed (see the README's requirements): nothing sent", vim.log.levels.ERROR)
 	end
 	vim.system({ launcher, "--deliver", S.session }, { text = true }, function(r)
 		vim.schedule(function()
@@ -3192,6 +3214,9 @@ function M.publish()
 	local others = #vim.tbl_filter(function(t)
 		return t.draft
 	end, S.remote)
+	for _, p in pairs(S.gl.posted) do -- posted before a publish that failed
+		others = others + (p.published and 0 or 1)
+	end
 	if #pending == 0 and others == 0 then
 		return notify("Nothing to publish")
 	end

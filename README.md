@@ -70,6 +70,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `]` / `[` | Next / previous hunk, on into the next / previous file | `]` / `[` |
 | `;d` | Stacked / side by side | `:diff` |
 | `}` / `{` | Next / previous file | `}` / `{` |
+| `j` / `k` | At the last / first line of a file, go on to the next / previous file | |
 | `)` / `(` | Next / previous commit; past the last comes the whole range | `)` / `(` |
 | `V` + `<CR>` | In the panel's commit list: the selected commits as one diff (oldest's parent to newest) | |
 | `;v` | Changes since an earlier version: an MR's pushed versions and every HEAD the review has seen (after Claude's next round, or a rebase) | |
@@ -83,7 +84,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `;S` | Send unsent comments to Claude | |
 | `;P` | Publish your comments to the GitLab MR | (`:submit`) |
 | `q` | Close the review | (`:q`) |
-| `?` | Help: keys by section and the commands (also `:ReviewHelp`) | `?` |
+| `?` | Help: keys by section and the main commands (also `:ReviewHelp`) | `?` |
 
 `<C-w>h` / `<C-w>l` move between panes too. Vim motions, search and every LSP key (`gd`,
 `gr`, `K`, ...) work as usual; `]` and `[` are taken whole, so `]d`-style maps are not
@@ -226,8 +227,6 @@ Run it after upgrading tuicr or Neovim.
 - Comments made before comments kept their lines (December 2026) stay on their line number.
 - In the range view the new side is the working tree; a range that does not end at your
   checkout cannot be reviewed that way (its commits can, one at a time).
-- The prompt `tuicr-popup` builds gives line numbers without saying which commit a
-  commit-view comment was made on.
 - `;g` blocks while it asks the LSP server: once or twice per changed function, or once per
   matching call site without call hierarchy (up to 3 s each, plus up to 3 s for servers to
   attach). Only calls between changed functions are drawn, not
