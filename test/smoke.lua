@@ -184,6 +184,23 @@ vim.api.nvim_feedkeys("x", "x", false)
 wait(function()
 	return not virt_text(fbuf):find("resolved", 1, true)
 end, "x again reopens it")
+vim.env.TMUX = nil -- so sending copies instead of pasting into a tmux pane
+local clip = {}
+vim.g.clipboard = {
+	name = "test",
+	copy = { ["+"] = function(lines) clip = lines end, ["*"] = function(lines) clip = lines end },
+	paste = { ["+"] = function() return clip end, ["*"] = function() return clip end },
+}
+pick = "second point"
+vim.api.nvim_feedkeys(";s", "x", false)
+wait(function()
+	return vim.fn.getreg("+") == "prompt"
+end, ";s sends the thread at the cursor")
+local _, listed = tuicr({ "comments", "--session", session_file() })
+local first_id = vim.iter(vim.json.decode(listed)):find(function(c)
+	return c.content == "second point on line 5"
+end).id
+check((vim.fn.readfile(vim.env.POPUP_ARGS)[1] or ""):find("--only " .. first_id, 1, true) ~= nil, ";s asks tuicr-popup for that thread only")
 pick = "second point"
 vim.api.nvim_feedkeys("\r", "x", false)
 check(vim.bo.filetype == "reviewthreads", "<CR> opens the thread in the threads pane")
@@ -347,6 +364,8 @@ vim.api.nvim_feedkeys(";+", "x", false)
 wait(function()
 	return log():find('POST projects/1/merge_requests/7/award_emoji {"name":"thumbsup"}', 1, true) ~= nil
 end, ";+ upvotes the MR")
+vim.api.nvim_feedkeys(";s", "x", false)
+check(vim.fn.getreg("+"):find("A thread on GitLab !7.-Why 5%?") ~= nil, ";s on a GitLab thread sends it as context")
 vim.api.nvim_win_set_cursor(0, { 3, 0 })
 vim.api.nvim_feedkeys("c", "x", false)
 type_comment("x3 too")

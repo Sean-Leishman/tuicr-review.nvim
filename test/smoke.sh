@@ -28,6 +28,10 @@ git push -q origin HEAD:refs/merge-requests/7/head
 
 mkdir -p "$tmp/bin"
 ln -s "$here/fake-glab" "$tmp/bin/glab"
+# tuicr-popup stand-in: records how it was called, prints a prompt
+printf '#!/bin/sh\necho "$@" >"$POPUP_ARGS"\necho prompt\n' >"$tmp/bin/tuicr-popup"
+chmod +x "$tmp/bin/tuicr-popup"
+export POPUP_ARGS=$tmp/popup.args
 export PATH=$tmp/bin:$PATH GLAB_LOG=$tmp/glab.log MR_BASE=$base MR_HEAD=$(git rev-parse HEAD)
 touch "$GLAB_LOG"
 

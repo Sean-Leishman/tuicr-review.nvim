@@ -82,7 +82,8 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `;g` | Call graph of the changed functions, drawn on the right; the file panel and `}` then go callees first. `<CR>` on the order list jumps to a function | |
 | `R` | Reload comments and GitLab threads | (`:e`) |
 | `<Tab>` / `<S-Tab>` | Next / previous pane: panel, old, new | `<Tab>` |
-| `;S` | Send unsent comments to Claude | |
+| `;S` | Send unsent comments to Claude: each with the code it was made on and the thread before it | |
+| `;s` | Send just the thread at the cursor; a GitLab or GitHub thread goes as context (where, code, every note) | |
 | `;P` | Publish your comments to the GitLab MR or GitHub PR | (`:submit`) |
 | `q` | Close the review | (`:q`) |
 | `?` | Help: keys by section and the main commands (also `:ReviewHelp`) | `?` |
@@ -135,7 +136,8 @@ Key names are the ones in `require("tuicr_review").config`.
   release, and `:Review` refuses any other version with a message saying so (raise
   `supported` in `session.lua` after running `test/smoke.sh` against a new one).
 - For Claude delivery: `tuicr-popup` from [dotfiles](https://github.com/Sean-Leishman/dotfiles)
-  (`bin/.local/scripts`). `:ReviewSend` runs `tuicr-popup --deliver <session>`, which builds the
+  (`bin/.local/scripts`). `:ReviewSend` runs `tuicr-popup --deliver <session>` (`;s` adds `--only <id>`, which needs the
+  tuicr-popup of December 2026), which builds the
   prompt, so without it sending does nothing. `TUICR_UI=nvim tuicr-popup [base|!iid]` opens this
   review in a tmux window and sends the comments when nvim exits; the `/tuicr` Claude Code mod uses it.
 - For GitLab: [`glab`](https://gitlab.com/gitlab-org/cli), authenticated (`glab auth login`)

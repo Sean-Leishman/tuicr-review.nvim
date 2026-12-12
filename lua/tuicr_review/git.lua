@@ -140,16 +140,24 @@ end
 -- falling back to git names (origin/master, HEAD~2).
 function M.rev(root, rev)
 	if M.is_jj(root) then
-		local out = M.jj(root, { "log", "--no-graph", "-r", rev, "-T", 'commit_id ++ "\\n"' })
-		local ids = out and vim.split(vim.trim(out), "\n", { trimempty = true }) or {}
-		if #ids == 1 then
-			return ids[1]
-		elseif #ids > 1 then
-			return nil, ("%s is %d commits in jj; give a single revision"):format(rev, #ids)
+		-- origin/main is jj's main@origin: the git name is not a revset, and a jj-only store
+		-- keeps remote bookmarks outside refs/remotes
+		local remote, name = rev:match("^([^/~^@]+)/([^~^@]+)$")
+		for _, r in ipairs({ rev, remote and (name .. "@" .. remote) }) do
+			local out = M.jj(root, { "log", "--no-graph", "-r", r, "-T", 'commit_id ++ "\\n"' })
+			local ids = out and vim.split(vim.trim(out), "\n", { trimempty = true }) or {}
+			if #ids == 1 then
+				return ids[1]
+			elseif #ids > 1 then
+				return nil, ("%s is %d commits in jj; give a single revision"):format(rev, #ids)
+			end
 		end
 	end
-	-- on jj's store in a jj-only repo: the shadow has no refs
-	local sha, err = M.git(root, { "rev-parse", "--verify", "--quiet", rev .. "^{commit}" }, true)
+	-- the shadow knows HEAD (HEAD~2); refs other than HEAD live in jj's store
+	local sha, err = M.git(root, { "rev-parse", "--verify", "--quiet", rev .. "^{commit}" })
+	if not sha and M.jj_only(root) then
+		sha, err = M.git(root, { "rev-parse", "--verify", "--quiet", rev .. "^{commit}" }, true)
+	end
 	if not sha then
 		return nil, ("Unknown revision %s%s"):format(rev, (err and err ~= "") and (": " .. err) or "")
 	end

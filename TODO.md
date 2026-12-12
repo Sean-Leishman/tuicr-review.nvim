@@ -82,3 +82,20 @@ copy (tuicr 0.30, sessions by path) differs.
   review started in nvim stays in nvim.
 - [x] 2026-12-07, overriding the earlier "do not push" decision: pushed to
   github.com/Sean-Leishman/tuicr-review.nvim (private) so the other copy can take these changes.
+
+## 7. Open (audit of 2026-12-12)
+
+- [ ] Publish at the lines comments now sit on (after follow_code), outdated ones as quoted notes.
+- [ ] Link published comments to their forge discussion by id, not by text (same text twice,
+  several notes in one GitHub review body).
+- [ ] Deleting a thread's first comment: re-parent its replies, move anchors and resolved.
+- [ ] Comments in a `V+<CR>` range view: record the range base, use it for in_view and publish.
+- [ ] jj-only: the 2 s poll runs `jj log` on the main loop; only re-read @- when the op log moves.
+- [ ] A jj working copy nested in a git repo resolves to the git repo.
+- [ ] `;m` on a comment made on uncommitted work.
+- [ ] `;g`'s callees-first order is lost on the next live refresh.
+- [ ] The fallback cleanup does not restore a buffer's own earlier maps.
+- [ ] `;S` sends no GitLab/GitHub threads (`;s` sends one); popup mode: `:cq` still sends, and
+  only the last review opened is sent; comments count as sent before the paste.
+- [ ] Tests: a fake `gh`; `;g`, `:ReviewDiagram`, `o`/`O`, m/M, C, `;c`, `;t`, R, `;P`, `;S`.
+- [ ] README: GitLab-only wording left (tagline, `R`, `<leader>cs`), "nothing makes jj snapshot".

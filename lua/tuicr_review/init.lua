@@ -12,12 +12,12 @@ local threads = require("tuicr_review.threads")
 local picker = require("tuicr_review.picker")
 local markdown = require("tuicr_review.markdown")
 
--- The forge of the repo under review, from its remote's host: GitHub for github.com, else GitLab.
-local forge = gitlab
-local function use_forge(root)
+-- A repo's forge, from its remote's host: GitHub for github.com, else GitLab.
+local function forge_for(root)
 	local url = git.git(root, { "remote", "get-url", gitlab.remote }, true) or ""
-	forge = url:find("github%.com[:/]") and github or gitlab
+	return url:find("github%.com[:/]") and github or gitlab
 end
+local forge = gitlab -- the open review's, set only once a review opens
 
 local M = {}
 local ns = vim.api.nvim_create_namespace("tuicr_review")
@@ -64,6 +64,7 @@ M.config = {
 		graph = ";g",
 		open_links = ";o", -- images and links in the thread, in the browser
 		send = ";S",
+		send_thread = ";s", -- just the thread at the cursor
 		publish = ";P",
 		close = "q",
 		help = "?",
@@ -77,6 +78,7 @@ M.config = {
 		note = "<leader>cg",
 		delete = "<leader>cd",
 		send = "<leader>cs",
+		send_thread = "<leader>cS",
 		publish = "<leader>cP",
 		next_file = "<leader>cn",
 		prev_file = "<leader>cp",
@@ -1657,24 +1659,24 @@ function M.open_mr(iid)
 	if not root then
 		return fail(rerr)
 	end
-	use_forge(root)
+	local f = forge_for(root) -- the open review keeps its own until this one opens
 	if not iid or iid == "" then
-		return picker.pick_mr(root, forge, function(mr)
+		return picker.pick_mr(root, f, function(mr)
 			M.open_mr(tostring(mr.iid))
 		end)
 	end
-	notify(("Fetching MR %s%s ..."):format(forge.mark, iid))
+	notify(("Fetching MR %s%s ..."):format(f.mark, iid))
 	vim.cmd.redraw()
-	local fetch = forge.fetch(root, iid) -- runs while the MR's details load
-	local mr, err = forge.get(root, iid)
+	local fetch = f.fetch(root, iid) -- runs while the MR's details load
+	local mr, err = f.get(root, iid)
 	local fetched = fetch:wait()
 	if not mr then
-		return fail(forge.name .. ": " .. err)
+		return fail(f.name .. ": " .. err)
 	end
 	if fetched.code ~= 0 then
 		return fail("git fetch: " .. vim.trim(fetched.stderr or ""))
 	end
-	local ok, cerr = forge.checkout(root, mr)
+	local ok, cerr = f.checkout(root, mr)
 	if not ok then
 		return fail(cerr)
 	end
@@ -1683,7 +1685,7 @@ function M.open_mr(iid)
 end
 
 start = function(root, base, used, mr)
-	use_forge(root)
+	local f = forge_for(root)
 	local verr = session.check_version()
 	if verr then
 		return fail(verr)
@@ -1702,10 +1704,10 @@ start = function(root, base, used, mr)
 		return fail(serr)
 	end
 
-	local gl = forge.load(path)
+	local gl = f.load(path)
 	if mr then
 		gl.mr = mr
-		forge.save(path, gl)
+		f.save(path, gl)
 	elseif gl.mr and git.head(root) == gl.mr.diff_refs.head_sha then
 		mr = gl.mr -- reviewed as an MR before and still at its head
 	end
@@ -1713,6 +1715,7 @@ start = function(root, base, used, mr)
 	if S then
 		M.close(true)
 	end
+	forge = f
 	S = {
 		root = root,
 		base = base,
@@ -3019,7 +3022,7 @@ end
 local HELP = {
 	{ "Navigation", { "next_hunk", "prev_hunk", "next_file", "prev_file", "next_comment", "prev_comment", "next_commit", "prev_commit", "versions", "made", "focus_next", "focus_prev" } },
 	{ "Comments", { "comment", "file_comment", "note", "thread", "reply", "edit", "delete", "fold", "fold_all", "threads", "open_links" } },
-	{ "Review", { "layout", "reviewed", "graph", "refresh", "send", "close", "help" } },
+	{ "Review", { "layout", "reviewed", "graph", "refresh", "send", "send_thread", "close", "help" } },
 	{ "GitLab and GitHub", { "publish", "resolve", "react", "upvote" } },
 }
 
@@ -3083,16 +3086,31 @@ end
 
 ------------------------------------------------------------------------------- send, publish
 
--- Popup mode: quitting is sending (tuicr-popup builds the prompt when nvim exits).
--- Otherwise build the same prompt via `tuicr-popup --deliver`, paste it into the Claude
--- pane of this tmux session (no Enter), or copy it when there is no single such pane.
-function M.send()
-	if not need_review() then
-		return
+-- Paste text into the Claude pane of this tmux session (no Enter), or copy it when there is
+-- no single such pane.
+local function to_claude(out)
+	vim.fn.setreg("+", out)
+	if not vim.env.TMUX then
+		return notify("Review copied to the clipboard")
 	end
-	if popup_mode() then
-		return vim.cmd("confirm qa")
+	local panes = vim.system({ "tmux", "list-panes", "-s", "-F", "#{pane_id} #{pane_current_command}" }, { text = true }):wait()
+	local claude = {}
+	for id, cmd in (panes.stdout or ""):gmatch("(%%%d+) (%S+)") do
+		if cmd == "claude" then
+			table.insert(claude, id)
+		end
 	end
+	if #claude ~= 1 then
+		return notify(("Review copied to the clipboard (%d Claude panes in this tmux session)"):format(#claude))
+	end
+	vim.system({ "tmux", "load-buffer", "-b", "review", "-" }, { stdin = out }):wait()
+	vim.system({ "tmux", "paste-buffer", "-p", "-d", "-b", "review", "-t", claude[1] }):wait()
+	notify("Review pasted into Claude (" .. claude[1] .. "); press Enter there to send")
+end
+
+-- Build the prompt with `tuicr-popup --deliver` (only: the first comment id of one thread) and
+-- hand it to Claude.
+local function deliver(only)
 	local launcher = vim.fn.exepath("tuicr-popup")
 	if launcher == "" then
 		launcher = vim.fn.expand("~/.local/scripts/tuicr-popup")
@@ -3100,36 +3118,73 @@ function M.send()
 	if vim.fn.executable(launcher) ~= 1 then
 		return notify("tuicr-popup is not installed (see the README's requirements): nothing sent", vim.log.levels.ERROR)
 	end
-	vim.system({ launcher, "--deliver", S.session }, { text = true }, function(r)
+	local args = { launcher, "--deliver", S.session }
+	if only then
+		vim.list_extend(args, { "--only", only })
+	end
+	vim.system(args, { text = true }, function(r)
 		vim.schedule(function()
 			local out = vim.trim(r.stdout or "")
 			if r.code ~= 0 or out == "" or out:find("^tuicr:") then
 				return notify(out ~= "" and out or vim.trim(r.stderr or "send failed"), vim.log.levels.WARN)
 			end
-			vim.fn.setreg("+", out)
 			refresh()
-			if not vim.env.TMUX then
-				return notify("Review copied to the clipboard")
-			end
-			local panes = vim.system({ "tmux", "list-panes", "-s", "-F", "#{pane_id} #{pane_current_command}" }, { text = true }):wait()
-			local claude = {}
-			for id, cmd in (panes.stdout or ""):gmatch("(%%%d+) (%S+)") do
-				if cmd == "claude" then
-					table.insert(claude, id)
-				end
-			end
-			if #claude ~= 1 then
-				return notify(("Review copied to the clipboard (%d Claude panes in this tmux session)"):format(#claude))
-			end
-			vim.system({ "tmux", "load-buffer", "-b", "review", "-" }, { stdin = out }):wait()
-			vim.system({ "tmux", "paste-buffer", "-p", "-d", "-b", "review", "-t", claude[1] }):wait()
-			notify("Review pasted into Claude (" .. claude[1] .. "); press Enter there to send")
+			to_claude(out)
 		end)
 	end)
 end
 
+-- Popup mode: quitting is sending (tuicr-popup builds the prompt when nvim exits).
+function M.send()
+	if not need_review() then
+		return
+	end
+	if popup_mode() then
+		return vim.cmd("confirm qa")
+	end
+	deliver()
+end
+
+-- A GitLab or GitHub thread as context for Claude: where it is, its code and every note. It is
+-- not a tuicr comment, so there is nothing to reply to and nothing is marked sent.
+local function forge_thread_text(t)
+	local where = t.path or "the review"
+	if t.start_line then
+		where = ("%s:%s%s"):format(t.path, t.start_line == t.end_line and t.start_line or (t.start_line .. "-" .. t.end_line), t.side == "old" and " (old)" or "")
+	end
+	local out = {
+		("A thread on %s %s%d (%s) at `%s`%s%s, for context:"):format(
+			forge.name, forge.mark, S.mr.iid, S.mr.web_url or "", where,
+			t.resolved and ", resolved" or "", t.outdated and ", outdated" or ""),
+	}
+	local buf = t.side == "old" and S.old_buf or (t.path and vim.fn.bufnr(S.view.root .. "/" .. t.path))
+	if t.start_line and not t.outdated and buf and buf ~= -1 and vim.api.nvim_buf_is_loaded(buf) then
+		table.insert(out, "```")
+		vim.list_extend(out, vim.api.nvim_buf_get_lines(buf, t.start_line - 1, t.end_line, false))
+		table.insert(out, "```")
+	end
+	for _, n in ipairs(t.notes) do
+		table.insert(out, ("> %s: %s"):format(n.author or "?", (n.body or ""):gsub("\n", "\n> ")))
+	end
+	return table.concat(out, "\n")
+end
+
+-- The thread at the cursor: yours with its unsent comments, through tuicr-popup like ;S; a
+-- GitLab or GitHub thread as it stands.
+function M.send_thread()
+	if not need_review() then
+		return
+	end
+	pick_thread(threads_here(), "Send to Claude", function(t)
+		if t.remote then
+			return to_claude(forge_thread_text(t))
+		end
+		deliver(t.key:match("^t:(.+)"))
+	end)
+end
+
 -- Post your unposted comments to the MR as drafts, then publish every draft you have on it
--- (also ones made in forge.nvim or the web UI) as one review. Agent replies stay local.
+-- (also ones made in gitlab.nvim or the web UI) as one review. Agent replies stay local.
 function M.publish()
 	if not need_review() then
 		return
@@ -3297,6 +3352,7 @@ ACTIONS = {
 	graph = { fn = M.graph, desc = "Call graph of the changed functions; files reordered callees first" },
 	open_links = { fn = M.open_links, desc = "Open the thread's images and links in the browser" },
 	send = { fn = M.send, desc = "Send unsent comments to Claude" },
+	send_thread = { fn = M.send_thread, desc = "Send the thread at the cursor to Claude (a GitLab/GitHub one as context)" },
 	publish = { fn = M.publish, desc = "Publish comments to the GitLab MR" },
 	close = { fn = function() M.close() end, desc = "Close the review" },
 	help = { fn = M.help, desc = "This help" },

@@ -321,10 +321,36 @@ function M.load_remote(root, mr, _, cb)
 	end)
 end
 
+-- Notes for the body of your pending review: GitHub will not edit a pending review's body, so
+-- they go in when it is submitted. Kept on disk, by review id, so a restart does not lose them:
+-- { [review id] = { { id = draft id, text } } }.
+local function held_path()
+	return vim.fn.stdpath("data") .. "/review/github-held.json"
+end
+
+local function held_read()
+	local f = io.open(held_path())
+	if not f then
+		return {}
+	end
+	local ok, v = pcall(vim.json.decode, f:read("*a"))
+	f:close()
+	return ok and type(v) == "table" and v or {}
+end
+
+local function held_write(h)
+	vim.fn.mkdir(vim.fs.dirname(held_path()), "p")
+	local f = assert(io.open(held_path(), "w"))
+	f:write(vim.json.encode(next(h) and h or vim.empty_dict()))
+	f:close()
+end
+
 function M.drafts(root, mr)
 	local out = shape(M.api(root, "POST", "graphql", load_vars(mr)), nil, mr).drafts or {}
-	for id, body in pairs(held) do
-		table.insert(out, { id = "review:" .. id, note = body })
+	for _, list in pairs(held_read()) do
+		for _, e in ipairs(list) do
+			table.insert(out, { id = e.id, note = e.text })
+		end
 	end
 	return out
 end
@@ -344,23 +370,31 @@ local function pending_review(root, mr, create)
 	return d and d.addPullRequestReview.pullRequestReview, err
 end
 
--- General notes for your pending review, by its id: GitHub will not edit a pending review's
--- body, so they go in when it is submitted. Kept for this nvim only.
-local held = {}
-
--- A general draft is the text held for the review: edit sets it, delete clears it.
+-- A note held for the review body is a draft of its own, "body:<review id>:<comment id>".
 function M.edit_draft(root, _, draft_id, body)
-	local review = draft_id:match("^review:(.+)$")
+	local review = draft_id:match("^body:([^:]+):")
 	if review then
-		held[review] = body
+		local h = held_read()
+		for _, e in ipairs(h[review] or {}) do
+			if e.id == draft_id then
+				e.text = body
+			end
+		end
+		held_write(h)
 		return {}
 	end
 	return gql(root, "mutation($id: ID!, $b: String!) { updatePullRequestReviewComment(input: { pullRequestReviewCommentId: $id, body: $b }) { clientMutationId } }", { id = draft_id, b = body })
 end
 
 function M.delete_draft(root, mr, draft_id)
-	if draft_id:match("^review:") then
-		return M.edit_draft(root, mr, draft_id, "")
+	local review = draft_id:match("^body:([^:]+):")
+	if review then
+		local h = held_read()
+		h[review] = vim.tbl_filter(function(e)
+			return e.id ~= draft_id
+		end, h[review] or {})
+		held_write(h)
+		return {}
 	end
 	return gql(root, "mutation($id: ID!) { deletePullRequestReviewComment(input: { id: $id }) { clientMutationId } }", { id = draft_id })
 end
@@ -472,7 +506,6 @@ function M.post(root, mr, comments, files, on_posted)
 	if not review then
 		return { "pending review: " .. tostring(rerr) }
 	end
-	local body = held[review.id] or ""
 	for _, c in ipairs(comments) do
 		local d
 		if c.reply_to and not c.reply_to:match("^issue:") and not c.reply_to:match("^review:") then
@@ -494,10 +527,11 @@ function M.post(root, mr, comments, files, on_posted)
 						c.refs and (" at " .. c.refs.head_sha:sub(1, 12)) or ""
 					)
 				or nil
-			local text = where and (where .. "\n\n" .. c.content) or c.content
-			body = body ~= "" and (body .. "\n\n" .. text) or text
-			M.edit_draft(root, mr, "review:" .. review.id, body)
-			d = "review:" .. review.id
+			d = ("body:%s:%s"):format(review.id, c.id)
+			local h = held_read()
+			h[review.id] = h[review.id] or {}
+			table.insert(h[review.id], { id = d, text = where and (where .. "\n\n" .. c.content) or c.content })
+			held_write(h)
 		end
 		if d then
 			on_posted(c, d)
@@ -511,9 +545,14 @@ function M.publish_all(root, mr)
 	if not review then
 		return err == nil and {} or nil, err -- no pending review: nothing to submit
 	end
-	local ok, serr = gql(root, "mutation($id: ID!, $b: String) { submitPullRequestReview(input: { pullRequestReviewId: $id, event: COMMENT, body: $b }) { clientMutationId } }", { id = review.id, b = held[review.id] })
+	local h = held_read()
+	local body = table.concat(vim.tbl_map(function(e)
+		return e.text
+	end, h[review.id] or {}), "\n\n")
+	local ok, serr = gql(root, "mutation($id: ID!, $b: String) { submitPullRequestReview(input: { pullRequestReviewId: $id, event: COMMENT, body: $b }) { clientMutationId } }", { id = review.id, b = body ~= "" and body or nil })
 	if ok then
-		held[review.id] = nil
+		h[review.id] = nil
+		held_write(h)
 	end
 	return ok, serr
 end
