@@ -42,4 +42,10 @@ for mode in colocate no-colocate workspace; do
 	echo "== $mode"
 	nvim --headless -u NONE -i NONE --cmd "set rtp^=$here/.." -c "luafile $here/jj.lua" f.txt || status=1
 done
+
+# a jj repo (no .git of its own) inside an unrelated git checkout is reviewed as itself
+git init -q "$tmp/outer"
+jj git clone --no-colocate "$tmp/origin.git" "$tmp/outer/inner" >/dev/null 2>&1
+echo "== nested in git"
+nvim --headless -u NONE -i NONE --cmd "set rtp^=$here/.." -c "lua local r = require('tuicr_review.git').root('$tmp/outer/inner'); io.stdout:write((r == '$tmp/outer/inner' and 'ok   ' or 'FAIL ') .. 'the jj repo, not the git checkout around it (' .. tostring(r) .. ')\n'); vim.cmd(r == '$tmp/outer/inner' and 'qa!' or 'cq!')" || status=1
 exit $status

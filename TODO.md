@@ -85,17 +85,19 @@ copy (tuicr 0.30, sessions by path) differs.
 
 ## 7. Open (audit of 2026-12-12)
 
-- [ ] Publish at the lines comments now sit on (after follow_code), outdated ones as quoted notes.
-- [ ] Link published comments to their forge discussion by id, not by text (same text twice,
+- [x] Publish at the lines comments now sit on (after follow_code), outdated ones as quoted notes.
+- [x] Link published comments to their forge discussion by id, not by text (same text twice,
   several notes in one GitHub review body).
-- [ ] Deleting a thread's first comment: re-parent its replies, move anchors and resolved.
-- [ ] Comments in a `V+<CR>` range view: record the range base, use it for in_view and publish.
-- [ ] jj-only: the 2 s poll runs `jj log` on the main loop; only re-read @- when the op log moves.
-- [ ] A jj working copy nested in a git repo resolves to the git repo.
-- [ ] `;m` on a comment made on uncommitted work.
-- [ ] `;g`'s callees-first order is lost on the next live refresh.
-- [ ] The fallback cleanup does not restore a buffer's own earlier maps.
-- [ ] `;S` sends no GitLab/GitHub threads (`;s` sends one); popup mode: `:cq` still sends, and
-  only the last review opened is sent; comments count as sent before the paste.
+- [x] Deleting a thread's first comment: re-parent its replies, move anchors and resolved.
+- [x] Comments in a `V+<CR>` range view: record the range base, use it for in_view and publish.
+- [x] jj-only: the 2 s poll runs `jj log` on the main loop; only re-read @- when the op log moves.
+- [x] A jj working copy nested in a git repo resolves to the git repo.
+- [x] `;m` on a comment made on uncommitted work.
+- [x] `;g`'s callees-first order is lost on the next live refresh.
+- [x] The fallback cleanup does not restore a buffer's own earlier maps.
+- [x] Popup mode: `:cq` sends nothing, every review opened is sent; a copy that never reached
+  Claude says its comments now count as sent.
+- [ ] `;S` sends no GitLab/GitHub threads; `;s` sends the one at the cursor. Decide whether `;S`
+  should add the threads you replied to.
 - [ ] Tests: a fake `gh`; `;g`, `:ReviewDiagram`, `o`/`O`, m/M, C, `;c`, `;t`, R, `;P`, `;S`.
 - [ ] README: GitLab-only wording left (tagline, `R`, `<leader>cs`), "nothing makes jj snapshot".

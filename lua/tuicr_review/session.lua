@@ -291,8 +291,29 @@ function M.comments(path, cb)
 	end)
 end
 
-function M.delete(path, id, cb)
-	call({ "delete", "--session", path, "--comment-id", id }, cb)
+-- Delete a comment and keep its thread together: when it started one, the oldest reply
+-- (by_age: the thread's comment ids, oldest first) takes its place, with its code and
+-- resolved mark.
+function M.delete(path, id, by_age, cb)
+	call({ "delete", "--session", path, "--comment-id", id }, function(out, err)
+		if not err then
+			local state = M.thread_state(path)
+			local heir
+			for _, r in ipairs(by_age) do
+				if r ~= id and state.parents[r] == id then
+					heir = heir or r
+					state.parents[r] = heir ~= r and heir or nil
+				end
+			end
+			if heir then
+				state.anchors[heir] = state.anchors[heir] or state.anchors[id]
+				state.resolved[heir] = state.resolved[id]
+			end
+			state.parents[id], state.anchors[id], state.resolved[id] = nil, nil, nil
+			save_thread_state(path, state)
+		end
+		cb(out, err)
+	end)
 end
 
 -- What tuicr-popup has sent to an agent: { [id] = the text sent, or true when it predates

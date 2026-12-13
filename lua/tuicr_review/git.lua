@@ -17,7 +17,7 @@ end
 -- HEAD and its own index at @- (jj's "HEAD"). Every working-copy question is then plain git
 -- (`git status`, `git diff HEAD`, untracked files), as in any repo, and nothing makes jj
 -- snapshot. What must reach jj (fetching an MR, worktrees) goes to jj's real store instead.
-local jjonly = {} -- root -> { store, shadow, head = sha the shadow is at, at = last sync }
+local jjonly = {} -- root -> { store, shadow, head = sha the shadow is at, ops = jj op heads then }
 
 function M.jj_only(root)
 	return jjonly[root] ~= nil
@@ -39,15 +39,35 @@ local function shadow_dir(root, store)
 	return dir
 end
 
--- Point the shadow's HEAD and index at @-. Read without a snapshot (--ignore-working-copy);
--- at most once a second unless forced, since git commands run often.
-local function sync(root, force)
+-- jj's current operations: @- can only move when they change, and reading them is a stat
+-- where asking jj is a process. A workspace's .jj/repo is a file naming the repo.
+local function op_heads(root)
+	local repo = root .. "/.jj/repo"
+	local st = vim.uv.fs_stat(repo)
+	if st and st.type == "file" then
+		local f = io.open(repo)
+		local to = f and vim.trim(f:read("*a")) or ""
+		if f then
+			f:close()
+		end
+		repo = to:sub(1, 1) == "/" and to or vim.fs.normalize(root .. "/.jj/" .. to)
+	end
+	local names = {}
+	for name in vim.fs.dir(repo .. "/op_heads/heads") do
+		table.insert(names, name)
+	end
+	table.sort(names)
+	return table.concat(names, " ")
+end
+
+-- Point the shadow's HEAD and index at @-. Read without a snapshot (--ignore-working-copy),
+-- and only when jj has done something since, since git commands run often.
+local function sync(root)
 	local s = jjonly[root]
-	local now = vim.uv.now()
-	if not force and s.at and now - s.at < 1000 then
+	local ops = op_heads(root)
+	if s.head and s.ops == ops then
 		return s.head
 	end
-	s.at = now
 	-- the first parent, as git's HEAD would be for a merge
 	local out = run({ "jj", "-R", root, "--ignore-working-copy", "--color", "never", "log", "--no-graph", "-r", "@", "-T", 'parents.map(|c| c.commit_id()).join("\n") ++ "\n"' })
 	local sha = out and vim.split(vim.trim(out), "\n")[1]
@@ -58,6 +78,9 @@ local function sync(root, force)
 			vim.system({ "git", "--git-dir=" .. s.shadow, "--work-tree=" .. root, "update-index", "-q", "--refresh" }):wait()
 			s.head = sha
 		end
+	end
+	if sha == s.head then
+		s.ops = ops
 	end
 	return s.head
 end
@@ -113,13 +136,15 @@ end
 
 -- Repo root. A jj repo works through its colocated git repo, or through jj's own store.
 function M.root(dir)
-	local out = run({ "git", "-C", dir, "rev-parse", "--show-toplevel" })
-	if out then
-		return vim.trim(out)
-	end
+	local top = run({ "git", "-C", dir, "rev-parse", "--show-toplevel" })
+	top = top and vim.trim(top)
 	local jroot = vim.fn.executable("jj") == 1 and run({ "jj", "-R", dir, "root" })
+	jroot = jroot and vim.trim(jroot)
+	-- a colocated jj repo is its git repo; a jj repo inside some other git checkout is itself
+	if top and not (jroot and vim.startswith(jroot, top .. "/")) then
+		return top
+	end
 	if jroot then
-		jroot = vim.trim(jroot)
 		local store = jj_store(jroot)
 		if not store then
 			return nil, "This jj repo keeps no git store; only git-backed jj repos can be reviewed"
@@ -166,7 +191,7 @@ end
 
 function M.head(root)
 	if M.jj_only(root) then
-		return sync(root, true) -- never stale: checks run right after `jj new`
+		return sync(root) -- never stale: `jj new` moves the op heads
 	end
 	local out = M.git(root, { "rev-parse", "HEAD" })
 	return out and vim.trim(out) or nil
@@ -317,6 +342,17 @@ function M.ensure_commit(root, sha, remote)
 	end
 	M.git(root, { "fetch", remote or "origin", sha }, true)
 	return has() or nil, "commit " .. sha:sub(1, 8) .. " is not here and could not be fetched"
+end
+
+-- A commit of the working tree's tracked changes, nil when there are none. Unreferenced, so
+-- git may prune it after a couple of weeks. Not in a jj-only repo: worktrees come from jj's
+-- store, which cannot see the shadow's objects.
+function M.snapshot(root)
+	if M.jj_only(root) then
+		return nil
+	end
+	local sha = vim.trim(M.git(root, { "stash", "create" }) or "")
+	return sha ~= "" and sha or nil
 end
 
 -- Lines of a file at the base commit; {} when it did not exist there.

@@ -290,6 +290,18 @@ wait(function()
 	return not virt_text(fbuf):find("why 50?", 1, true)
 end, "dd deletes your comment, not the agent's")
 check(virt_text(fbuf):find("Fixed.", 1, true) ~= nil, "agent reply stays")
+local _, before = tuicr({ "comments", "--session", session_file() })
+local root_id = vim.iter(vim.json.decode(before)):find(function(c)
+	return c.content == "second point on line 5"
+end).id
+pick = "second point"
+vim.api.nvim_feedkeys("dd", "x", false)
+wait(function()
+	local text = virt_text(fbuf)
+	return not text:find("second point", 1, true) and text:find("reply, edited twice", 1, true) ~= nil
+end, "dd on a thread's first comment keeps its reply")
+local side = vim.json.decode(table.concat(vim.fn.readfile((session_file():gsub("%.json$", ".threads.json"))), "\n"))
+check(not vim.tbl_contains(vim.tbl_values(side.parents), root_id) and side.anchors[root_id] == nil, "the reply takes over the thread (no parent left pointing at the deleted comment)")
 
 ------------------------------------------------------------------------------ one commit
 
@@ -374,6 +386,10 @@ type_comment("x3 too")
 wait(function()
 	return virt_text(fbuf):find("x3 too", 1, true) ~= nil
 end, "comment on the MR")
+vim.api.nvim_feedkeys(";S", "x", false)
+wait(function()
+	return (vim.fn.readfile(vim.env.POPUP_ARGS)[1] or ""):find("--deliver " .. session_file(), 1, true) ~= nil
+end, ";S hands the session to tuicr-popup")
 vim.fn.confirm = function()
 	return 1
 end
@@ -396,6 +412,7 @@ vim.cmd("Review main")
 vim.cmd("only")
 vim.cmd("ReviewClose")
 check(#vim.api.nvim_list_tabpages() == 1 and vim.bo[fbuf].modifiable and vim.fn.maparg("c", "n", false, true).buffer ~= 1, ":ReviewClose after :only")
+vim.keymap.set("n", "r", ":echo 'mine'<CR>", { buffer = fbuf }) -- a map of the file's own, which r replaces
 vim.cmd("Review main")
 vim.api.nvim_set_current_win(wins().new)
 package.loaded.tuicr_review = nil
@@ -404,6 +421,8 @@ vim.cmd("ReviewClose")
 check(#vim.api.nvim_list_tabpages() == 1 and vim.bo[fbuf].modifiable and vim.fn.maparg("c", "n", false, true).buffer ~= 1
 	and #vim.tbl_filter(function(b) return vim.api.nvim_buf_get_name(b):find("^review://") end, vim.api.nvim_list_bufs()) == 0,
 	":ReviewClose when the plugin has lost the review")
+check((vim.fn.maparg("r", "n", false, true).rhs or ""):find("mine", 1, true) ~= nil, "and puts the file's own maps back")
+vim.keymap.del("n", "r", { buffer = fbuf })
 -- The code changing under the review: Claude edits, a new file, a commit, a rebase.
 local function sh(cmd)
 	return vim.system({ "sh", "-c", cmd }, { cwd = repo, text = true }):wait()
@@ -451,6 +470,25 @@ check(vim.wo[w.new].winbar:find("as commented on", 1, true) ~= nil
 	and vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w.new), 6, 7, false)[1] == "local x7 = 7"
 	and thread_row("about x7") == 7, ";m shows the code as it was, the comment on its line")
 vim.api.nvim_feedkeys("(", "x", false)
+vim.api.nvim_set_current_win(wins().new)
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.api.nvim_feedkeys("c", "x", false)
+type_comment("on uncommitted work")
+wait(function()
+	return thread_row("on uncommitted work") == 1
+end, "comment on an uncommitted line")
+sh("sed -i 's/^-- one$/-- uno/' f.lua")
+wait(function()
+	return virt_text(vim.api.nvim_win_get_buf(wins().new)):find("outdated made on", 1, true) ~= nil
+		and not virt_text(vim.api.nvim_win_get_buf(wins().new)):find("on uncommitted work", 1, true)
+end, "and the line changing outdates it")
+vim.api.nvim_set_current_win(wins().new)
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+pick = "on uncommitted work"
+vim.api.nvim_feedkeys(";m", "x", false)
+w = wins()
+check(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w.new), 0, 1, false)[1] == "-- one", ";m shows uncommitted work as it was")
+vim.api.nvim_feedkeys("(", "x", false)
 sh("git add -A && git commit -qm 'D: edits'")
 wait(function()
 	return panel_text():find("Commits 3", 1, true) ~= nil
@@ -479,6 +517,18 @@ end
 vim.api.nvim_win_set_cursor(0, { first_commit, 0 })
 vim.api.nvim_feedkeys("Vj\r", "x", false)
 check(vim.wo[wins().new].winbar:find("commits 1-2 of", 1, true) ~= nil, "V over commits then <CR> reviews them as one diff")
+vim.api.nvim_set_current_win(wins().new)
+vim.api.nvim_win_set_cursor(0, { 5, 0 })
+vim.api.nvim_feedkeys("c", "x", false)
+type_comment("across both commits")
+local rbuf = vim.api.nvim_win_get_buf(wins().new)
+wait(function()
+	return virt_text(rbuf):find("across both commits", 1, true) ~= nil
+end, "a comment in the range view shows there")
+vim.api.nvim_set_current_win(wins().panel)
+vim.api.nvim_win_set_cursor(0, { first_commit + 1, 0 })
+vim.api.nvim_feedkeys("\r", "x", false)
+check(not virt_text(vim.api.nvim_win_get_buf(wins().new)):find("across both commits", 1, true), "and not on the newest commit alone")
 review.close()
 
 -- Stacked: one diff window, removed lines above their place, added lines marked.
@@ -520,6 +570,119 @@ check(vim.api.nvim_buf_get_name(0):find("f.lua$") ~= nil, "k twice at the top go
 vim.api.nvim_feedkeys(";d", "x", false)
 check(wins().new ~= nil, ";d again: side by side")
 review.close()
+
+-- Keys no other check presses: thread jumps, file and review comments, folds, the threads
+-- pane, refresh, the call graph and a mermaid drawing.
+local M = require("tuicr_review") -- `review` is the copy from before the reload test above
+vim.cmd("Review main")
+w = wins()
+vim.api.nvim_set_current_win(w.new)
+local kbuf = vim.api.nvim_get_current_buf()
+local function thread_at(row)
+	return #vim.api.nvim_buf_get_extmarks(kbuf, ns, { row - 1, 0 }, { row - 1, -1 }, { details = true, type = "virt_lines" }) > 0
+end
+for _, row in ipairs({ 2, 4 }) do
+	vim.api.nvim_win_set_cursor(0, { row, 0 })
+	vim.api.nvim_feedkeys("c", "x", false)
+	type_comment("mark " .. row)
+	wait(function()
+		return virt_text(kbuf):find("mark " .. row, 1, true) ~= nil
+	end, "a thread on line " .. row)
+	vim.api.nvim_set_current_win(w.new)
+end
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.api.nvim_feedkeys("m", "x", false)
+local first_thread = vim.fn.line(".")
+check(first_thread > 1 and thread_at(first_thread), "m jumps to the next thread")
+vim.api.nvim_feedkeys("m", "x", false)
+local second_thread = vim.fn.line(".")
+vim.api.nvim_feedkeys("M", "x", false)
+check(second_thread > first_thread and vim.fn.line(".") == first_thread, "M jumps back")
+local bottoms = count(virt_text(kbuf), "╰")
+vim.api.nvim_feedkeys("o", "x", false)
+check(count(virt_text(kbuf), "╰") == bottoms - 1, "o folds the thread here")
+vim.api.nvim_feedkeys("o", "x", false)
+check(count(virt_text(kbuf), "╰") == bottoms, "o again unfolds it")
+vim.api.nvim_feedkeys("O", "x", false)
+check(count(virt_text(kbuf), "╰") == 0, "O folds every thread")
+vim.api.nvim_feedkeys("O", "x", false)
+check(count(virt_text(kbuf), "╰") >= bottoms, "O again unfolds them (outdated ones too)")
+vim.api.nvim_feedkeys("C", "x", false)
+type_comment("about the whole file")
+wait(function()
+	return virt_text(kbuf):find("about the whole file", 1, true) ~= nil
+end, "C comments on the file, drawn above its first line")
+vim.api.nvim_set_current_win(wins().new)
+vim.api.nvim_feedkeys(";c", "x", false)
+type_comment("about the whole review")
+wait(function()
+	local _, out = tuicr({ "comments", "--session", session_file() })
+	return out:find("about the whole review", 1, true) ~= nil and panel_text():find("General", 1, true) ~= nil
+end, ";c comments on the review, listed in the panel")
+vim.api.nvim_set_current_win(wins().new)
+vim.api.nvim_feedkeys("R", "x", false)
+check(virt_text(kbuf):find("about the whole file", 1, true) ~= nil, "R reloads and keeps the threads")
+vim.api.nvim_feedkeys(";t", "x", false)
+check(vim.bo.filetype == "reviewthreads" and table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"):find("about the whole review", 1, true) ~= nil, ";t opens every thread in the threads pane")
+M.close()
+-- ;g: two changed functions, one calling the other (no LSP: matched by name in the file)
+vim.fn.writefile({ "local function leaf()", "\treturn 1", "end", "", "local function root()", "\treturn leaf()", "end", "", "return root" }, repo .. "/k.lua")
+vim.system({ "git", "-C", repo, "add", "k.lua" }):wait()
+vim.system({ "git", "-C", repo, "commit", "-qm", "E: k" }):wait()
+vim.cmd("Review main")
+vim.api.nvim_set_current_win(wins().new)
+vim.api.nvim_feedkeys(";g", "x", false)
+wait(function()
+	local graph_text = ""
+	for _, gw in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+		graph_text = graph_text .. table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(gw), 0, -1, false), "\n")
+	end
+	return graph_text:find("review order", 1, true) and graph_text:find("leaf", 1, true) and graph_text:find("root", 1, true)
+end, ";g draws the changed functions and a review order")
+M.close()
+-- :ReviewDiagram on a ```mermaid block: drawn, or (no mermaid-ascii) its source shown
+vim.cmd("enew")
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { "```mermaid", "graph TD", "  A --> B", "```" })
+vim.api.nvim_win_set_cursor(0, { 2, 0 })
+vim.cmd("ReviewDiagram")
+local drawn
+for _, dw in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+	local b = vim.api.nvim_win_get_buf(dw)
+	if vim.api.nvim_buf_get_name(b):find("diagram", 1, true) then
+		drawn = table.concat(vim.api.nvim_buf_get_lines(b, 0, -1, false), "\n")
+	end
+end
+check(drawn and drawn:find("A", 1, true) and drawn:find("B", 1, true), ":ReviewDiagram shows the diagram (or its source without mermaid-ascii)")
+vim.cmd("only | enew!")
+
+-- Publishing where the code is now: a comment, then the code moves under it.
+-- Last, since it commits and moves the MR.
+local function git_in_repo(args)
+	return vim.system(vim.list_extend({ "git", "-C", repo }, args), { text = true }):wait()
+end
+vim.env.MR_HEAD = vim.trim(git_in_repo({ "rev-parse", "HEAD" }).stdout)
+vim.cmd("Review !7")
+vim.api.nvim_set_current_win(wins().new)
+local mbuf = vim.api.nvim_get_current_buf()
+local x15 = vim.fn.index(vim.api.nvim_buf_get_lines(mbuf, 0, -1, false), "local x15 = 150") + 1
+vim.api.nvim_win_set_cursor(0, { x15, 0 })
+vim.api.nvim_feedkeys("c", "x", false)
+type_comment("about x15")
+wait(function()
+	return virt_text(mbuf):find("about x15", 1, true) ~= nil
+end, "a comment on x15")
+vim.fn.writefile(vim.list_extend({ "-- a", "-- b" }, vim.fn.readfile(repo .. "/f.lua")), repo .. "/f.lua")
+git_in_repo({ "commit", "-qam", "moved" })
+vim.env.MR_HEAD = vim.trim(git_in_repo({ "rev-parse", "HEAD" }).stdout)
+wait(function()
+	return vim.api.nvim_buf_get_lines(mbuf, 0, 1, false)[1] == "-- a"
+end, "the code moves under it")
+require("tuicr_review").publish() -- `review` is the copy from before the reload test above
+local posted = vim.iter(vim.fn.readfile(vim.env.GLAB_LOG)):find(function(l)
+	return l:find("about x15", 1, true) ~= nil
+end) or ""
+check(posted:find('"new_line":' .. (x15 + 2), 1, true) ~= nil, "it is published where its code is now")
+vim.cmd("ReviewClose")
 
 say(failures == 0 and "all passed" or (failures .. " failed"))
 return failures
