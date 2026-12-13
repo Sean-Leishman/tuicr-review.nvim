@@ -77,7 +77,7 @@ end
 local repos = {}
 local function repo(root)
 	if not repos[root] then
-		local url = vim.trim(git.git(root, { "remote", "get-url", M.remote }, true) or "")
+		local url = vim.trim(git.git(root, { "config", "--get", "remote." .. M.remote .. ".url" }, true) or "")
 		repos[root] = url:match("github%.com[:/](.-)%.git$") or url:match("github%.com[:/](.-)/?$") or ""
 	end
 	return repos[root]

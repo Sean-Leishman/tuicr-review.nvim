@@ -12,9 +12,9 @@ local threads = require("tuicr_review.threads")
 local picker = require("tuicr_review.picker")
 local markdown = require("tuicr_review.markdown")
 
--- A repo's forge, from its remote's host: GitHub for github.com, else GitLab.
+-- A repo's forge, from its remote's configured host (before url.insteadOf): GitHub for github.com, else GitLab.
 local function forge_for(root)
-	local url = git.git(root, { "remote", "get-url", gitlab.remote }, true) or ""
+	local url = git.git(root, { "config", "--get", "remote." .. gitlab.remote .. ".url" }, true) or ""
 	return url:find("github%.com[:/]") and github or gitlab
 end
 local forge = gitlab -- the open review's, set only once a review opens
@@ -33,7 +33,9 @@ M.config = {
 	-- Buffer-local keys in the review's windows, taken from tuicr where it has one (`;` is
 	-- tuicr's leader). false turns one off.
 	keys = {
-		comment = "c", -- line, or the visual range
+		comment = "c", -- line, or the visual range; for the agent (;S sends it)
+		forge_comment = "gc", -- the same, for the MR/PR (;P publishes it)
+		audience = ";a", -- the thread at the cursor: for the agent, or for the MR/PR
 		file_comment = "C",
 		note = ";c", -- comment on the whole review
 		delete = "dd",
@@ -74,6 +76,8 @@ M.config = {
 		open = "<leader>co",
 		mr = "<leader>cm",
 		comment = "<leader>cc",
+		forge_comment = "<leader>cr",
+		audience = "<leader>ca",
 		file_comment = "<leader>cf",
 		note = "<leader>cg",
 		delete = "<leader>cd",
@@ -381,7 +385,7 @@ local function draw(buf, list, width)
 	end
 	local n = vim.api.nvim_buf_line_count(buf)
 	for _, t in ipairs(list) do
-		local lines = threads.lines(t, width, folded(t), { base = project_url() })
+		local lines = threads.lines(t, width, folded(t), { base = project_url(), forge = forge.name })
 		if t.start_line then
 			local first = math.min(t.start_line, n) - 1
 			local last = math.min(t.end_line or t.start_line, n) - 1
@@ -844,6 +848,8 @@ local function render()
 		resolved = S.thread_state.resolved,
 		anchors = S.thread_state.anchors,
 		seen = S.thread_state.seen,
+		audience = S.thread_state.audience,
+		forge = forge.name,
 		linked = S.linked,
 		mr = S.mr,
 	})
@@ -899,7 +905,7 @@ local function render()
 		end, old)
 		if valid_buf(S.new_buf) and #moved > 0 then
 			for _, t in ipairs(moved) do
-				vim.api.nvim_buf_set_extmark(S.new_buf, ns, t.end_line - 1, 0, { virt_lines = threads.lines(t, width, folded(t), { base = project_url() }) })
+				vim.api.nvim_buf_set_extmark(S.new_buf, ns, t.end_line - 1, 0, { virt_lines = threads.lines(t, width, folded(t), { base = project_url(), forge = forge.name }) })
 				set_marker(S.new_buf, t.end_line, t)
 			end
 		end
@@ -2081,7 +2087,7 @@ local function input(title, on_submit, initial, thread)
 	elseif thread then
 		local cbuf = vim.api.nvim_create_buf(false, true)
 		vim.bo[cbuf].bufhidden = "wipe"
-		local rows = write_chunks(cbuf, (threads.lines(thread, width - 2, false, { base = project_url() })))
+		local rows = write_chunks(cbuf, (threads.lines(thread, width - 2, false, { base = project_url(), forge = forge.name })))
 		local height = math.max(1, math.min(rows, math.floor(vim.o.lines * 0.45)))
 		local top = math.max(0, math.floor((vim.o.lines - height - 12) / 2))
 		local col = math.floor((vim.o.columns - width) / 2)
@@ -2226,6 +2232,9 @@ local function add(target, text)
 		if target.parent and okj and c.id then
 			session.set_parent(path, c.id, target.parent)
 		end
+		if target.forge and okj and c.id and not target.parent then
+			session.set_audience(path, c.id, "forge")
+		end
 		if target.anchor and okj and c.id then
 			session.set_anchor(path, c.id, target.anchor)
 		end
@@ -2239,11 +2248,13 @@ local function add(target, text)
 	end)
 end
 
-function M.comment(line1, line2)
+-- forge: for the MR/PR (published by ;P) instead of the agent (sent by ;S).
+function M.comment(line1, line2, forge_bound)
 	local t = here()
 	if not t then
 		return
 	end
+	t.forge = forge_bound
 	t.line, t.end_line = math.min(line1, line2), math.max(line1, line2)
 	-- What it is about, so it can follow the code (and be shown as it was) later.
 	t.anchor = {
@@ -2256,15 +2267,15 @@ function M.comment(line1, line2)
 		tree = not (S.view.at or S.view.commit) and S.dirty and git.snapshot(S.root) or nil,
 	}
 	local where = t.line == t.end_line and tostring(t.line) or (t.line .. "-" .. t.end_line)
-	input(("%s:%s%s"):format(t.file, where, t.side == "old" and " [old]" or ""), function(text)
+	input(("%s:%s%s → %s"):format(t.file, where, t.side == "old" and " [old]" or "", forge_bound and forge.name or "agent"), function(text)
 		add(t, text)
 	end)
 end
 
-local function comment_visual()
+local function comment_visual(forge_bound)
 	local a, b = vim.fn.line("v"), vim.fn.line(".")
 	vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
-	M.comment(a, b)
+	M.comment(a, b, forge_bound)
 end
 
 function M.file_comment()
@@ -2401,6 +2412,31 @@ local function reply_to(t)
 		local lines = t.stored or { t.start_line, t.end_line }
 		add({ file = t.path, line = lines[1], end_line = lines[2], side = t.side, commit = t.commit, parent = first }, text)
 	end, nil, t)
+end
+
+-- A thread of yours goes to the agent (;S) or to the MR/PR (;P), not both: switch which.
+-- Once on GitLab/GitHub it stays there.
+function M.audience()
+	if not need_review() then
+		return
+	end
+	-- in the panel, the thread on that row (review notes live there)
+	local row = vim.api.nvim_get_current_buf() == S.panel_buf and S.panel_rows[vim.api.nvim_win_get_cursor(0)[1]]
+	local mine = vim.tbl_filter(function(t)
+		return not t.remote and t.key:match("^t:") ~= nil
+	end, row and row.thread and { row.thread } or threads_here())
+	pick_thread(mine, "Switch who it is for", function(t)
+		for _, n in ipairs(t.notes) do
+			if n.mine and S.gl.posted[n.id] then
+				return notify(("Already on %s: it stays there"):format(forge.name), vim.log.levels.WARN)
+			end
+		end
+		local first = t.key:match("^t:(.+)")
+		local to_forge = session.thread_state(S.session).audience[first] ~= "forge" -- stored: a second ;a may come before the redraw
+		session.set_audience(S.session, first, to_forge and "forge" or nil)
+		notify(to_forge and ("For %s now: ;P publishes it"):format(forge.name) or "For the agent now: ;S sends it")
+		refresh()
+	end)
 end
 
 -- GitLab threads resolve on GitLab; a thread only you and the agent see is marked resolved
@@ -2654,7 +2690,7 @@ draw_pane = function()
 	table.insert(lines, { { ("─"):rep(width), "ReviewMeta" } })
 	local t = pane_thread()
 	if t then
-		local tl, own = threads.lines(t, width - 2, false, { base = project_url() })
+		local tl, own = threads.lines(t, width - 2, false, { base = project_url(), forge = forge.name })
 		for k, l in ipairs(tl) do
 			table.insert(lines, l)
 			owner[#lines] = own[k]
@@ -3262,7 +3298,7 @@ end
 -- Sections like tuicr's `?`.
 local HELP = {
 	{ "Navigation", { "next_hunk", "prev_hunk", "next_file", "prev_file", "next_comment", "prev_comment", "next_commit", "prev_commit", "versions", "made", "focus_next", "focus_prev" } },
-	{ "Comments", { "comment", "file_comment", "note", "thread", "reply", "edit", "delete", "fold", "fold_all", "threads", "open_links" } },
+	{ "Comments", { "comment", "forge_comment", "audience", "file_comment", "note", "thread", "reply", "edit", "delete", "fold", "fold_all", "threads", "open_links" } },
 	{ "Review", { "layout", "reviewed", "graph", "refresh", "send", "send_thread", "close", "help" } },
 	{ "GitLab and GitHub", { "publish", "resolve", "react", "upvote" } },
 }
@@ -3463,8 +3499,19 @@ function M.publish()
 	if git.dirty(root) then
 		return notify("Uncommitted changes would shift line numbers; commit or stash them first", vim.log.levels.ERROR)
 	end
+	-- yours in threads for the MR/PR; threads for the agent stay local
+	local for_forge = {}
+	for _, t in ipairs(S.threads) do
+		if t.forge then
+			for _, n in ipairs(t.notes) do
+				for_forge[n.id or ""] = true
+			end
+		end
+	end
+	local state = session.thread_state(S.session) -- read now: a ;a just before may not be drawn yet
 	local pending = vim.deepcopy(vim.tbl_filter(function(c)
-		return not threads.is_agent(c.author) and not S.gl.posted[c.id]
+		local forge_bound = for_forge[c.id] or state.audience[state.parents[c.id] or c.id] == "forge"
+		return forge_bound and not threads.is_agent(c.author) and not S.gl.posted[c.id]
 	end, S.comments))
 	local base_ok = S.base == mr.diff_refs.base_sha
 	local parents = {}
@@ -3530,7 +3577,8 @@ function M.publish()
 		others = others + (p.published and 0 or 1)
 	end
 	if #pending == 0 and others == 0 then
-		return notify("Nothing to publish")
+		return notify(("Nothing to publish: `%s` comments are for the agent; `%s` (or `%s` on a thread) makes one for %s"):format(
+			M.config.keys.comment or "c", M.config.keys.forge_comment or "gc", M.config.keys.audience or ";a", forge.name))
 	end
 	local msg = ("Publish to MR %s%d: %d comment(s)%s?"):format(
 		forge.mark,
@@ -3579,8 +3627,19 @@ ACTIONS = {
 			M.comment(row, row)
 		end,
 		visual = comment_visual,
-		desc = "Comment on the line / selection",
+		desc = "Comment on the line / selection, for the agent",
 	},
+	forge_comment = {
+		fn = function()
+			local row = vim.api.nvim_win_get_cursor(0)[1]
+			M.comment(row, row, true)
+		end,
+		visual = function()
+			comment_visual(true)
+		end,
+		desc = "Comment on the line / selection, for the MR/PR",
+	},
+	audience = { fn = function() M.audience() end, desc = "Thread here: for the agent, or for the MR/PR" },
 	file_comment = { fn = M.file_comment, desc = "Comment on the file" },
 	note = { fn = M.note, desc = "Comment on the review" },
 	delete = { fn = M.delete, desc = "Delete your comment here" },

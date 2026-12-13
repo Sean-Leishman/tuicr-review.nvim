@@ -6,6 +6,9 @@ Code review in Neovim for agent-written diffs and GitLab merge requests.
   go-to-definition, references and hover all work while you review.
 - **tuicr's keys:** inside the review the diff windows are read-only and take tuicr's single
   keys (`c` comments, `}` next file, `m` next comment, ...). The file stays editable everywhere else.
+- **Who a comment is for:** each thread of yours is for the agent (`c`) or for the MR/PR
+  (`gc`), never both, and says so in its header: `[you → agent]` or `[you → GitLab]`;
+  others' threads on the MR read `[@bob on GitLab]`. `;a` switches one.
 - **Notes to Claude:** comments are stored in a [tuicr](https://github.com/agavra/tuicr)
   session. `tuicr-popup` turns them into a prompt, the agent replies with
   `tuicr review add`, and the replies appear in the thread within a second.
@@ -56,7 +59,9 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 
 | Key | | tuicr |
 |---|---|---|
-| `c` | New thread on the line, or the visual selection. The side is the window you are in | `c` |
+| `c` | New thread on the line, or the visual selection, **for the agent**: `;S` sends it, `;P` never publishes it. The side is the window you are in | `c` |
+| `gc` | The same, **for the MR/PR**: `;P` publishes it, `;S` never sends it | |
+| `;a` | Switch the thread at the cursor (or on the panel row) between the agent and the MR/PR, until it is published | |
 | `C` | Comment on the file | `C` |
 | `;c` | Comment on the whole review | `;c` |
 | `<CR>` | The thread at the cursor, selected in the threads pane | |
@@ -224,8 +229,10 @@ Key names are the ones in `require("tuicr_review").config`.
 `test/jj.sh` does the jj cases (colocated, non-colocated, and a workspace: commits,
 uncommitted work, one commit, live refresh, an MR). tuicr
 stores the comments and `test/fake-glab` stands in for GitLab. It covers comments, agent
-replies, alignment, reviewed marks, deletion, the commit view, replies, resolve and publish.
-Run it after upgrading tuicr or Neovim.
+replies, alignment, reviewed marks, deletion, the commit view, replies, resolve and publish,
+who each comment is for, and most keys. When tuicr-popup is installed (`TUICR_POPUP`, else
+`~/.local/scripts/tuicr-popup`) it also checks the prompt Claude gets. `test/github.sh` does
+the same for a GitHub PR with `test/fake-gh`. Run them after upgrading tuicr or Neovim.
 
 ## Limitations
 

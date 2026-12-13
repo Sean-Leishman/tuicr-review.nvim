@@ -74,7 +74,7 @@ end
 
 -- ctx: { comments (oldest first), parents = {reply id = thread's first id},
 --        resolved = {first id = true} (local threads), remote, delivered = {id},
---        posted = {id = {published}}, linked, mr }
+--        posted = {id = {published}}, linked, mr, audience = {first id = "forge"}, forge = "GitLab" }
 -- A comment starts its own thread unless it is a recorded reply (`a`), or an agent's: agents
 -- answer with `tuicr review add` at the same spot, so theirs joins the latest thread there.
 function M.build(ctx)
@@ -101,6 +101,9 @@ function M.build(ctx)
 				notes = {},
 			}
 			t.resolved = (ctx.resolved or {})[c.id] == true
+			-- who it is for: GitLab/GitHub, or the agent (comments posted before audiences were
+			-- kept went to both, and count as the forge's)
+			t.forge = (ctx.audience or {})[c.id] == "forge" or posted ~= nil
 			t.anchor = (ctx.anchors or {})[c.id] -- the code it was made on
 			at[key] = at[key] or {}
 			table.insert(at[key], t)
@@ -128,20 +131,20 @@ function M.build(ctx)
 			else
 				note.author = c.author
 			end
-			local sent = ctx.delivered[c.id]
-			local delivered = sent == true or sent == c.content
-			if delivered then
-				table.insert(note.tags, "sent")
-			elseif sent then
-				table.insert(note.tags, "edited, not sent")
+			if t.forge then
+				if posted then
+					table.insert(note.tags, posted.published and "published" or "draft on " .. (ctx.forge or "GitLab"))
+					note.published = posted.published
+				else
+					table.insert(note.tags, "not published")
+				end
+				note.done = posted and posted.published
+			else
+				local sent = ctx.delivered[c.id]
+				local delivered = sent == true or sent == c.content
+				table.insert(note.tags, delivered and "sent" or (sent and "edited, not sent" or "not sent"))
+				note.done = delivered
 			end
-			if posted then
-				table.insert(note.tags, posted.published and "gitlab" or "gitlab draft")
-				note.published = posted.published
-			elseif ctx.mr then
-				table.insert(note.tags, "draft")
-			end
-			note.done = delivered and (posted and posted.published or not ctx.mr)
 		end
 		table.insert(t.notes, note)
 	end
@@ -206,6 +209,14 @@ function M.lines(t, width, folded, opts)
 	local first = t.notes[1]
 	local border = M.author_hl(first)
 	local states = {}
+	-- who it is for: what you write in it goes there
+	if t.remote then
+		table.insert(states, "on " .. (opts and opts.forge or "GitLab"))
+	elseif t.forge then
+		table.insert(states, "→ " .. (opts and opts.forge or "GitLab"))
+	else
+		table.insert(states, "→ agent")
+	end
 	if t.draft then
 		table.insert(states, "draft")
 	end

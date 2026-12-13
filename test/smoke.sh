@@ -36,3 +36,20 @@ export PATH=$tmp/bin:$PATH GLAB_LOG=$tmp/glab.log MR_BASE=$base MR_HEAD=$(git re
 touch "$GLAB_LOG"
 
 nvim --headless -u NONE -i NONE --cmd "set rtp^=$here/.." -c "luafile $here/smoke.lua" "$repo/f.lua"
+
+# The prompt Claude gets, from the real tuicr-popup when it is installed (it lives in dotfiles).
+popup=${TUICR_POPUP:-$HOME/.local/scripts/tuicr-popup}
+if [[ -x $popup ]]; then
+	prompt=$(for s in "$XDG_DATA_HOME"/nvim/review/sessions/*.json; do
+		# session files only: the side files and the index have no repo
+		if [[ $(jq -r ".repo_path // empty" "$s") ]]; then XDG_DATA_HOME=$tmp/popup "$popup" --deliver "$s"; fi
+	done)
+	fail=0
+	expect() { if eval "$1"; then echo "ok   $2"; else echo "FAIL $2"; fail=1; fi; }
+	expect 'grep -q "only for the agent" <<<"$prompt"' "the prompt has your comments for the agent"
+	expect '! grep -q "x3 too" <<<"$prompt"' "and not those for GitLab"
+	expect 'grep -q "code as of" <<<"$prompt"' "each with the code it was made on"
+	exit $fail
+else
+	echo "skip: no tuicr-popup at $popup (set TUICR_POPUP) for the prompt checks"
+fi

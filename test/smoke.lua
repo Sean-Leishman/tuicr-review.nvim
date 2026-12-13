@@ -179,7 +179,7 @@ pick = "second point"
 vim.api.nvim_feedkeys("x", "x", false)
 wait(function()
 	local text = virt_text(fbuf)
-	return text:find("▸ [you resolved] L5  second", 1, true) ~= nil
+	return text:find("▸ [you → agent resolved] L5  second", 1, true) ~= nil
 end, "x resolves a local thread, which folds")
 vim.api.nvim_feedkeys("x", "x", false)
 wait(function()
@@ -315,7 +315,7 @@ check(vim.wo[w.new].winbar:find("commit", 1, true) ~= nil, "winbar names the com
 check(not virt_text(cbuf):find("Fixed.", 1, true), "range comments stay with the range view")
 vim.api.nvim_set_current_win(w.new)
 vim.api.nvim_win_set_cursor(0, { 12, 0 })
-vim.api.nvim_feedkeys("c", "x", false)
+vim.api.nvim_feedkeys("gc", "x", false)
 type_comment("y on its own commit")
 wait(function()
 	for _, f in pairs(session_json().files) do
@@ -381,11 +381,26 @@ end, ";+ upvotes the MR")
 vim.api.nvim_feedkeys(";s", "x", false)
 check(vim.fn.getreg("+"):find("A thread on GitLab !7.-Why 5%?") ~= nil, ";s on a GitLab thread sends it as context")
 vim.api.nvim_win_set_cursor(0, { 3, 0 })
-vim.api.nvim_feedkeys("c", "x", false)
+vim.api.nvim_feedkeys("gc", "x", false)
 type_comment("x3 too")
 wait(function()
 	return virt_text(fbuf):find("x3 too", 1, true) ~= nil
 end, "comment on the MR")
+check(virt_text(fbuf):find("→ GitLab%] L3[^\n]*\n[^\n]*x3 too") ~= nil, "gc marks its thread for GitLab")
+vim.api.nvim_win_set_cursor(0, { 9, 0 })
+vim.api.nvim_feedkeys("c", "x", false)
+type_comment("only for the agent")
+wait(function()
+	return virt_text(fbuf):find("→ agent%] L9[^\n]*\n[^\n]*only for the agent") ~= nil
+end, "c marks its thread for the agent")
+vim.api.nvim_feedkeys(";a", "x", false)
+wait(function()
+	return virt_text(fbuf):find("→ GitLab%] L9[^\n]*\n[^\n]*only for the agent") ~= nil
+end, ";a switches it to GitLab")
+vim.api.nvim_feedkeys(";a", "x", false)
+wait(function()
+	return virt_text(fbuf):find("→ agent%] L9[^\n]*\n[^\n]*only for the agent") ~= nil
+end, "and back to the agent")
 vim.api.nvim_feedkeys(";S", "x", false)
 wait(function()
 	return (vim.fn.readfile(vim.env.POPUP_ARGS)[1] or ""):find("--deliver " .. session_file(), 1, true) ~= nil
@@ -401,6 +416,7 @@ review.publish()
 check(log():find('"new_line":3', 1, true) and log():find("bulk_publish", 1, true), "publish posts a draft at the line and publishes")
 local commit_b = vim.trim(vim.system({ "git", "-C", repo, "rev-parse", "HEAD~1" }):wait().stdout)
 check(log():find('"head_sha":"' .. commit_b .. '"', 1, true) ~= nil, "a comment made on one commit goes up against that commit")
+check(not log():find("only for the agent", 1, true), "a comment for the agent is not published")
 local posts = select(2, log():gsub("POST projects/1/merge_requests/7/draft_notes {", ""))
 review.publish()
 check(select(2, log():gsub("POST projects/1/merge_requests/7/draft_notes {", "")) == posts, "publishing again posts nothing twice")
@@ -655,7 +671,7 @@ end
 check(drawn and drawn:find("A", 1, true) and drawn:find("B", 1, true), ":ReviewDiagram shows the diagram (or its source without mermaid-ascii)")
 vim.cmd("only | enew!")
 
--- Publishing where the code is now: a comment, then the code moves under it.
+-- Publishing where the code is now: a comment for GitLab, then the code moves under it.
 -- Last, since it commits and moves the MR.
 local function git_in_repo(args)
 	return vim.system(vim.list_extend({ "git", "-C", repo }, args), { text = true }):wait()
@@ -666,11 +682,11 @@ vim.api.nvim_set_current_win(wins().new)
 local mbuf = vim.api.nvim_get_current_buf()
 local x15 = vim.fn.index(vim.api.nvim_buf_get_lines(mbuf, 0, -1, false), "local x15 = 150") + 1
 vim.api.nvim_win_set_cursor(0, { x15, 0 })
-vim.api.nvim_feedkeys("c", "x", false)
+vim.api.nvim_feedkeys("gc", "x", false)
 type_comment("about x15")
 wait(function()
 	return virt_text(mbuf):find("about x15", 1, true) ~= nil
-end, "a comment on x15")
+end, "a comment for GitLab on x15")
 vim.fn.writefile(vim.list_extend({ "-- a", "-- b" }, vim.fn.readfile(repo .. "/f.lua")), repo .. "/f.lua")
 git_in_repo({ "commit", "-qam", "moved" })
 vim.env.MR_HEAD = vim.trim(git_in_repo({ "rev-parse", "HEAD" }).stdout)
