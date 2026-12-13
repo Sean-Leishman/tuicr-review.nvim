@@ -104,9 +104,9 @@ local function popup_mode()
 end
 
 local function popup_report(text)
-	local f = io.open(vim.env.REVIEW_SESSION_OUT, "w")
+	local f = io.open(vim.env.REVIEW_SESSION_OUT, "a")
 	if f then
-		f:write(text)
+		f:write(text .. "\n")
 		f:close()
 	end
 end
@@ -267,6 +267,7 @@ local function set_highlights()
 	hl("ReviewSent", { link = "Comment" })
 	hl("ReviewSign", { link = "DiagnosticWarn" })
 	hl("ReviewMeta", { link = "Comment" })
+	hl("ReviewNew", { fg = yellow, bold = true })
 	-- Float titles sit on the border: give them its background, not the editor's.
 	local function get(name)
 		return vim.api.nvim_get_hl(0, { name = name, link = false })
@@ -304,6 +305,9 @@ end
 local function folded(t)
 	if S.folded[t.key] ~= nil then
 		return S.folded[t.key]
+	end
+	if t.unread then
+		return false -- an answer you have not read yet: shown, whatever else it is
 	end
 	return t.resolved == true or t.outdated == true -- as GitLab collapses outdated threads
 end
@@ -453,6 +457,13 @@ local function render_panel()
 		add("Review " .. (S.spec ~= "" and S.spec or "working tree"), "ReviewHeader")
 		add("base " .. S.base:sub(1, 8), "ReviewMeta")
 	end
+	local unread = 0
+	for _, t in ipairs(S.threads) do
+		unread = unread + (t.unread or 0)
+	end
+	if unread > 0 then
+		add(("%d new %s  m next"):format(unread, unread == 1 and "reply" or "replies"), "ReviewNew")
+	end
 	if S.view.since or S.view.at then
 		add("")
 		add(S.view.since and ("● since %s %s"):format(S.view.since.label, S.view.since.sha:sub(1, 8)) or ("● as commented on " .. S.view.at:sub(1, 8)), "ReviewCurrent")
@@ -591,6 +602,24 @@ end
 -- The stacked diff, drawn into the real file: each hunk's removed lines above where they
 -- were, as code on red with their old numbers in the gutter, and its added lines on green
 -- with a bar, the changed part of a changed line stronger, as in tuicr's unified view.
+-- Virtual text gives a tab one cell, or the width to the window's next tab stop, gutter
+-- included: expand tabs as the buffer would. Returns the width drawn.
+local function untab(chunks, ts)
+	local col = 0
+	for _, c in ipairs(chunks) do
+		local parts = vim.split(c[1], "\t", { plain = true })
+		local out = parts[1]
+		col = col + vim.fn.strdisplaywidth(parts[1])
+		for i = 2, #parts do
+			local pad = ts - col % ts
+			out = out .. (" "):rep(pad) .. parts[i]
+			col = col + pad + vim.fn.strdisplaywidth(parts[i])
+		end
+		c[1] = out
+	end
+	return col
+end
+
 local function draw_stacked(hs)
 	local buf, win = S.new_buf, S.new_win
 	if not (valid_buf(buf) and valid_buf(S.old_buf) and valid_win(win)) then
@@ -600,6 +629,9 @@ local function draw_stacked(hs)
 	local new = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
 	local n = #new
 	local lang = markdown.language("", vim.bo[S.old_buf].filetype)
+	-- textoff is as of the last redraw: after a file switch the status column (numbers,
+	-- signs) may not have been laid out for this buffer yet.
+	vim.cmd("redraw")
 	local info = vim.fn.getwininfo(win)[1]
 	local gutter, width = info.textoff, info.width - info.textoff
 	-- The part of a changed line that differs: common start and end trimmed.
@@ -649,8 +681,9 @@ local function draw_stacked(hs)
 			-- as the status column lays out a line: number, space, a sign slot (2), marker,
 			-- space, bar
 			local line = { { (" "):rep(math.max(0, gutter - 6 - #num)) .. num .. "     ", "LineNr" }, { "▌", "ReviewDelSign" } }
+			local drawn = untab(chunks, vim.bo[buf].tabstop)
 			vim.list_extend(line, chunks)
-			table.insert(line, { (" "):rep(math.max(0, width - vim.fn.strdisplaywidth(removed[k]))), "ReviewDel" })
+			table.insert(line, { (" "):rep(math.max(0, width - drawn)), "ReviewDel" })
 			table.insert(virt, line)
 		end
 		local row = nc > 0 and ns_ - 1 or ns_ -- above a hunk's first new line, or the line after a deletion
@@ -706,6 +739,29 @@ end
 
 local pane -- the threads pane, when open (see M.pane)
 local draw_pane -- redrawn with everything else (defined with the pane below)
+local graph_pane -- the call graph, in the threads pane's place (see M.graph)
+local draw_graph -- redrawn with everything else (defined with M.graph)
+
+-- While the graph is open, files go in its order (callees first), also when the list is
+-- reloaded; the rest keep theirs, after.
+local function graph_order(files)
+	local rank = graph_pane and graph_pane.rank
+	if not rank then
+		return files
+	end
+	local was = {}
+	for i, f in ipairs(files) do
+		was[f] = i
+	end
+	table.sort(files, function(a, b)
+		local ra, rb = rank[a.path] or math.huge, rank[b.path] or math.huge
+		if ra ~= rb then
+			return ra < rb
+		end
+		return was[a] < was[b]
+	end)
+	return files
+end
 local goto_thread -- defined with the thread list
 
 -- Comments follow the code they were made on, as GitLab's do: when the lines at a comment
@@ -778,12 +834,13 @@ local function render()
 		parents = S.thread_state.parents,
 		resolved = S.thread_state.resolved,
 		anchors = S.thread_state.anchors,
+		seen = S.thread_state.seen,
 		linked = S.linked,
 		mr = S.mr,
 	})
 	for _, t in ipairs(S.threads) do
 		if t.anchor and t.start_line then
-			t.made = { head = t.anchor.head, base = t.anchor.base, start_line = t.start_line, end_line = t.end_line }
+			t.made = { head = t.anchor.head, base = t.anchor.base, uncommitted = t.anchor.uncommitted, start_line = t.start_line, end_line = t.end_line }
 		elseif S.view.at and t.made and t.made.start_line then
 			t.start_line, t.end_line = t.made.start_line, t.made.end_line -- GitLab's original position
 		end
@@ -841,6 +898,7 @@ local function render()
 		render_panel()
 		set_winbars()
 		draw_pane()
+		draw_graph()
 		return
 	end
 	local old_blocks = draw(S.old_buf, old, width)
@@ -865,6 +923,7 @@ local function render()
 	render_panel()
 	set_winbars()
 	draw_pane()
+	draw_graph()
 end
 
 ------------------------------------------------------------------------------- data
@@ -1058,7 +1117,7 @@ local function on_tree_change(head)
 	if S.view.since then
 		S.view.files = M.since_files(S.view.since) or S.view.files
 	else
-		S.view = { root = S.root, base = S.base, files = files }
+		S.view = { root = S.root, base = S.base, files = graph_order(files) }
 	end
 	local i = 1
 	for k, f in ipairs(S.view.files) do
@@ -1265,9 +1324,10 @@ local function layout()
 	end
 	vim.api.nvim_win_set_width(S.panel_win, PANEL_WIDTH)
 	local pane_width = 0
-	if pane and valid_win(pane.win) then
+	local right = (pane and valid_win(pane.win) and pane.win) or (graph_pane and valid_win(graph_pane.win) and graph_pane.win)
+	if right then
 		pane_width = math.min(90, math.max(50, math.floor(vim.o.columns / 3)))
-		vim.api.nvim_win_set_width(pane.win, pane_width)
+		vim.api.nvim_win_set_width(right, pane_width)
 	end
 	if valid_win(S.old_win) then
 		local separators = pane_width > 0 and 3 or 2
@@ -1525,6 +1585,9 @@ local function show_made(t)
 	local m = t.made
 	if not (m and m.head) then
 		return notify("Not known what this was made on (made before the plugin kept that)")
+	end
+	if m.uncommitted and t.anchor then
+		return notify(("Made on uncommitted changes, in no commit. The lines were:\n%s"):format(table.concat(t.anchor.lines, "\n")))
 	end
 	local ok, err = git.ensure_commit(S.root, m.head, forge.remote)
 	if not ok then
@@ -1790,6 +1853,7 @@ start = function(root, base, used, mr)
 end
 
 local function teardown(review)
+	session.set_seen(review.session)
 	if review.timer and not review.timer:is_closing() then
 		review.timer:stop()
 		review.timer:close()
@@ -1910,7 +1974,7 @@ function M.close(keep_nvim)
 			pcall(deactivate, buf)
 		end
 	end
-	S, pane = nil, nil
+	S, pane, graph_pane = nil, nil, nil
 	if review then
 		local ok, err = pcall(teardown, review)
 		if not ok then
@@ -2150,6 +2214,8 @@ function M.comment(line1, line2)
 		lines = vim.api.nvim_buf_get_lines(0, t.line - 1, t.end_line, false),
 		head = S.view.at or (S.view.commit and S.view.commit.sha) or S.head,
 		base = S.view.base,
+		-- the range view's new side is the working tree: the lines may be in no commit yet
+		uncommitted = not (S.view.at or S.view.commit) and t.side ~= "old" and git.dirty(S.view.root, t.file) or nil,
 	}
 	local where = t.line == t.end_line and tostring(t.line) or (t.line .. "-" .. t.end_line)
 	input(("%s:%s%s"):format(t.file, where, t.side == "old" and " [old]" or ""), function(text)
@@ -2604,6 +2670,9 @@ function M.pane(key)
 	if pane_open() and not key then
 		return close_pane()
 	end
+	if graph_pane and valid_win(graph_pane.win) then
+		M.graph() -- closes it: one pane on the right at a time
+	end
 	if not pane_open() then
 		local buf = vim.api.nvim_create_buf(false, true)
 		vim.bo[buf].bufhidden = "wipe"
@@ -2910,63 +2979,194 @@ goto_thread = function(t)
 	notify(t.path .. " is not in this view")
 end
 
--- The changed functions and the calls between them, drawn on the right. The file panel and
--- `}` then follow the graph, callees first; <CR> on the order list jumps to a function.
+-- The call graph of the changed functions, on the right in the threads pane's place: a
+-- tree from callers down to what they call, each function numbered in the order to read it
+-- (callees first), with its threads and the file's reviewed mark. The function at the
+-- cursor is highlighted; <CR> goes to one, y copies the graph as mermaid. The file panel and
+-- } follow the same order.
+-- graph_pane: { win, buf, nodes, edges, guessed, rank = { [path] = n }, commit, current = key,
+--   rows = { [row] = node } }
+local function graph_open()
+	return graph_pane ~= nil and valid_win(graph_pane.win)
+end
+
+local function close_graph()
+	if graph_open() then
+		vim.api.nvim_win_close(graph_pane.win, true)
+	end
+	graph_pane = nil
+	layout()
+end
+
+-- Threads on a function's lines, and how many of their replies are new.
+local function graph_marks(n)
+	local count, unread = 0, 0
+	for _, t in ipairs(n.first and S.threads or {}) do
+		if t.path == n.path and t.start_line and t.start_line - 1 >= n.first and t.start_line - 1 <= n.last then
+			count, unread = count + 1, unread + (t.unread or 0)
+		end
+	end
+	return count, unread
+end
+
+draw_graph = function()
+	if not graph_open() then
+		graph_pane = nil
+		return
+	end
+	local g = graph_pane
+	local num, by_key, called = {}, {}, {}
+	for i, n in ipairs(g.nodes) do
+		num[n.key], by_key[n.key] = i, n
+	end
+	for _, list in pairs(g.edges) do
+		for _, k in ipairs(list) do
+			called[k] = true
+		end
+	end
+	local lines, rows, shown = { { { "Call graph", "ReviewHeader" }, { "  numbers: review order, callees first", "ReviewMeta" } }, {} }, {}, {}
+	local function walk(n, prefix, branch)
+		local again = shown[n.key]
+		shown[n.key] = true
+		local line = { { prefix .. branch, "ReviewMeta" }, { ("%d "):format(num[n.key]), "ReviewMeta" }, { n.name, "ReviewHeader" } }
+		table.insert(line, { ("  %s:%d"):format(vim.fn.fnamemodify(n.path, ":t"), n.row + 1), "ReviewMeta" })
+		local count, unread = graph_marks(n)
+		if count > 0 then
+			table.insert(line, { ("  %d %s"):format(count, count == 1 and "thread" or "threads"), "ReviewSign" })
+		end
+		if unread > 0 then
+			table.insert(line, { " · new", "ReviewNew" })
+		end
+		if S.meta.reviewed[n.path] then
+			table.insert(line, { "  ✓", "ReviewReviewed" })
+		end
+		if again then
+			table.insert(line, { "  ↑ above", "ReviewMeta" })
+		end
+		table.insert(lines, line)
+		rows[#lines] = n
+		if again then
+			return
+		end
+		local kids = vim.tbl_map(function(k)
+			return by_key[k]
+		end, g.edges[n.key] or {})
+		table.sort(kids, function(a, b)
+			return num[a.key] < num[b.key]
+		end)
+		local inner = prefix .. (branch == "├─ " and "│  " or (branch == "" and "" or "   "))
+		for i, kid in ipairs(kids) do
+			walk(kid, inner, i == #kids and "└─ " or "├─ ")
+		end
+	end
+	for _, n in ipairs(g.nodes) do -- callers no other changed function calls are the roots
+		if not called[n.key] then
+			walk(n, "", "")
+		end
+	end
+	for _, n in ipairs(g.nodes) do -- only reached through a cycle
+		if not shown[n.key] then
+			walk(n, "", "")
+		end
+	end
+	if g.guessed > 0 then
+		vim.list_extend(lines, { {}, { { ("No LSP server for %d functions: their calls are matched by name, in the file"):format(g.guessed), "ReviewMeta" } } })
+	end
+	local cursor = vim.api.nvim_win_get_cursor(g.win)
+	write_chunks(g.buf, lines)
+	for row, n in pairs(rows) do
+		if n.key == g.current then
+			vim.api.nvim_buf_set_extmark(g.buf, ns, row - 1, 0, { line_hl_group = "ReviewCurrent" })
+		end
+	end
+	g.rows = rows
+	pcall(vim.api.nvim_win_set_cursor, g.win, { math.min(cursor[1], #lines), 0 })
+end
+
+-- Highlight the changed function the cursor is in (the innermost).
+function M.graph_follow_cursor()
+	if not (S and graph_open()) or vim.api.nvim_get_current_win() ~= S.new_win then
+		return
+	end
+	local f, row = cur_file(), vim.api.nvim_win_get_cursor(S.new_win)[1] - 1
+	local best
+	for _, n in ipairs(graph_pane.nodes) do
+		if f and n.path == f.path and n.first and row >= n.first and row <= n.last and (not best or n.first > best.first) then
+			best = n
+		end
+	end
+	local key = best and best.key
+	if key ~= graph_pane.current then
+		graph_pane.current = key
+		draw_graph()
+	end
+end
+
 function M.graph()
 	if not need_review() then
 		return
 	end
+	if graph_open() then
+		return close_graph()
+	end
 	notify("Building the call graph…")
-	local graph, diagram = require("tuicr_review.graph"), require("tuicr_review.diagram")
+	vim.cmd("redraw")
+	local graph = require("tuicr_review.graph")
 	local nodes, edges, guessed = graph.build(S.view)
-	local commit = S.view.commit and S.view.commit.sha
 	if #nodes == 0 then
 		return notify("No changed code to graph")
 	end
 
-	local rank, was = {}, {}
+	local rank = {}
 	for i, n in ipairs(nodes) do
 		rank[n.path] = rank[n.path] or i
 	end
-	for i, f in ipairs(S.view.files) do
-		was[f] = i
+
+	if pane_open() then
+		close_pane() -- one pane on the right at a time
 	end
-	local cur = S.view.files[S.cur]
-	table.sort(S.view.files, function(a, b)
-		local ra, rb = rank[a.path] or math.huge, rank[b.path] or math.huge
-		if ra ~= rb then
-			return ra < rb
-		end
-		return was[a] < was[b]
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.bo[buf].bufhidden = "wipe"
+	vim.bo[buf].filetype = "reviewgraph"
+	local win
+	vim.api.nvim_win_call(S.new_win, function()
+		vim.cmd("botright vsplit")
+		win = vim.api.nvim_get_current_win()
 	end)
+	vim.api.nvim_win_set_buf(win, buf)
+	local wo = vim.wo[win]
+	wo.number, wo.relativenumber, wo.signcolumn, wo.foldcolumn, wo.statuscolumn = false, false, "no", "0", ""
+	wo.wrap, wo.cursorline, wo.winfixwidth, wo.fillchars = false, true, true, "eob: "
+	wo.winbar = "%#Comment# call graph  <CR> go · y copy as mermaid · q close%*"
+	graph_pane = { win = win, buf = buf, nodes = nodes, edges = edges, guessed = guessed, rank = rank, commit = S.view.commit and S.view.commit.sha, rows = {} }
+	local cur = S.view.files[S.cur]
+	graph_order(S.view.files)
 	for i, f in ipairs(S.view.files) do
 		if f == cur then
 			S.cur = i
 		end
 	end
-	render()
-
-	local mermaid = graph.mermaid(nodes, edges)
-	local lines, err = diagram.ascii(mermaid)
-	if not lines then
-		lines = vim.list_extend(vim.list_extend(err, { "" }), mermaid)
+	layout()
+	local function map(lhs, fn)
+		if lhs then
+			vim.keymap.set("n", lhs, M.guard(fn), { buffer = buf, nowait = true })
+		end
 	end
-	vim.list_extend(lines, { "", "Review order, callees first (<CR> jumps)" })
-	local first = #lines + 1
-	for i, n in ipairs(nodes) do
-		table.insert(lines, ("%2d %s  %s:%d"):format(i, n.name, n.path, n.row + 1))
-	end
-	if guessed > 0 then
-		vim.list_extend(lines, { "", ("No LSP server for %d functions: their calls were matched by name, within the file"):format(guessed) })
-	end
-	local buf = diagram.window(lines)
-	vim.keymap.set("n", "<CR>", function()
-		local n = nodes[vim.api.nvim_win_get_cursor(0)[1] - first + 1]
+	map("q", close_graph)
+	map(M.config.keys.graph, close_graph)
+	map("<CR>", function()
+		local n = graph_pane.rows[vim.api.nvim_win_get_cursor(0)[1]]
 		if n then
 			-- start_line and commit: back to the view the graph was built in
-			goto_thread({ path = n.path, side = "new", start_line = n.row + 1, end_line = n.row + 1, commit = commit })
+			goto_thread({ path = n.path, side = "new", start_line = n.row + 1, end_line = n.row + 1, commit = graph_pane.commit })
 		end
-	end, { buffer = buf })
+	end)
+	map("y", function()
+		vim.fn.setreg(vim.v.register, table.concat(graph.mermaid(nodes, edges), "\n") .. "\n")
+		notify("Call graph copied as mermaid (:ReviewDiagram draws it)")
+	end)
+	render()
+	sync() -- the split ran WinLeave in the diff window, which took its review keys away
 end
 
 -- Visual rows over the panel's commit list, then <CR>: those commits as one diff.
@@ -3432,13 +3632,32 @@ function M.setup(opts)
 			end))
 		end,
 	})
-	vim.api.nvim_create_autocmd("CursorMoved", { group = group, callback = M.guard(M.pane_follow_cursor) })
+	vim.api.nvim_create_autocmd("CursorMoved", {
+		group = group,
+		callback = M.guard(function()
+			M.pane_follow_cursor()
+			M.graph_follow_cursor()
+		end),
+	})
 	vim.api.nvim_create_autocmd("TabClosed", {
 		group = group,
 		callback = function()
 			if S and not vim.api.nvim_tabpage_is_valid(S.tab) then
 				S.tab = nil
 				M.close(true)
+			end
+		end,
+	})
+	-- Quitting nvim with a review open (popup mode's q is :qa) skips close(): do what
+	-- teardown must not miss, or the replies stay "new" and the commit worktree registered.
+	vim.api.nvim_create_autocmd("VimLeavePre", {
+		group = group,
+		callback = function()
+			if S then
+				session.set_seen(S.session)
+			end
+			if S and S.worktree then
+				git.remove_worktree(S.root, S.worktree)
 			end
 		end,
 	})

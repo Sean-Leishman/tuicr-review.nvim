@@ -131,8 +131,9 @@ local ok, out = tuicr({ "add", "--session", path, "--target-file", "f.lua", "--l
 check(ok, "agent reply through tuicr: " .. (ok and "" or out))
 wait(function()
 	local text = virt_text(fbuf)
-	return text:find("Claude", 1, true) and text:find("ai-generated", 1, true)
-end, "agent reply appears in the thread, marked ai-generated")
+	return text:find("Claude", 1, true) and text:find("ai-generated", 1, true) and text:find("new reply", 1, true)
+		and panel_text():find("1 new reply", 1, true)
+end, "agent reply appears in the thread, marked ai-generated and new")
 -- Pickers (several threads or comments on a line) choose the entry containing `pick`.
 local pick
 vim.ui.select = function(items, opts, cb)
@@ -326,6 +327,7 @@ check(not virt_text(vim.api.nvim_win_get_buf(wins().new)):find("own commit", 1, 
 review.close()
 check(#vim.api.nvim_list_tabpages() == 1 and vim.bo[fbuf].modifiable, "close restores the file")
 check(vim.fn.isdirectory((wt:gsub("/f.lua$", ""))) == 0, "close removes the worktree")
+check(require("tuicr_review.session").thread_state(path).seen ~= nil, "close marks the agent's replies read")
 vim.cmd("Review !7")
 w = wins()
 fbuf = vim.api.nvim_win_get_buf(w.new)

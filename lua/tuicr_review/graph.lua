@@ -108,7 +108,8 @@ local function file_nodes(root, base, f, fi)
 		if name then
 			local r, c = name:range()
 			local key = f.path .. ":" .. r
-			found[key] = found[key] or { key = key, path = f.path, row = r, col = c, buf = buf, file = fi, fn = fn, name = vim.treesitter.get_node_text(name, buf) }
+			local first, _, last = fn:range()
+			found[key] = found[key] or { key = key, path = f.path, row = r, col = c, first = first, last = last, buf = buf, file = fi, fn = fn, name = vim.treesitter.get_node_text(name, buf) }
 		else
 			top = math.min(top or row, row)
 		end

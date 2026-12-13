@@ -66,7 +66,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `x` | Resolve / reopen the thread at the cursor: on GitLab when it is there, else marked beside the session | |
 | `;r` | React with an emoji to the GitLab thread at the cursor (again: take it back) | |
 | `;+` | 👍 the merge request (again: take it back); the panel shows the MR's reactions | |
-| `o` / `O` | Fold / unfold the thread here (no thread: the code fold) / every thread in the file; resolved and outdated threads start folded | |
+| `o` / `O` | Fold / unfold the thread here (no thread: the code fold) / every thread in the file; resolved and outdated threads start folded, unless the agent has answered since you last closed the review (then "new reply", and the panel counts them) | |
 | `m` / `M` | Next / previous comment, on into the next file | `m` / `M` |
 | `]` / `[` | Next / previous hunk, on into the next / previous file | `]` / `[` |
 | `;d` | Stacked / side by side | `:diff` |
@@ -79,7 +79,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `r` | Toggle the file reviewed (stored in the tuicr session) | `r` |
 | `;o` | Open the thread's images and links in the browser | |
 | `;t` | Threads pane on the right: every thread (this file's first), the selected one in full below. Moving in the list follows the code; moving in the code selects the thread on that line. In it, `<CR>` goes to the thread, `a` `i` `dd` `x` `;r` `;o` `;m` act on the comment under the cursor or the selected thread, `m`/`M` step threads, `q` closes | |
-| `;g` | Call graph of the changed functions, drawn on the right; the file panel and `}` then go callees first. `<CR>` on the order list jumps to a function | |
+| `;g` | Call graph pane on the right, in the threads pane's place: a tree from callers down to what they call, each changed function numbered in review order (callees first), with its threads and ✓ when the file is reviewed. The function at the cursor is highlighted; the file panel and `}` follow the order. In it, `<CR>` goes to a function, `y` copies the graph as mermaid, `q` closes | |
 | `R` | Reload comments and GitLab threads | (`:e`) |
 | `<Tab>` / `<S-Tab>` | Next / previous pane: panel, old, new | `<Tab>` |
 | `;S` | Send unsent comments to Claude: each with the code it was made on and the thread before it | |
@@ -144,8 +144,8 @@ Key names are the ones in `require("tuicr_review").config`.
 - For GitHub: [`gh`](https://cli.github.com), authenticated (`gh auth login`). A repo whose
   `origin` is on github.com is reviewed against GitHub, any other against GitLab.
 - Optional: jj (colocated repos), tmux
-- For `;g` and `:ReviewDiagram`: [mermaid-ascii](https://github.com/AlexanderGrooff/mermaid-ascii)
-  (without it you get the mermaid source). `;g` also needs a treesitter parser for the language
+- For `:ReviewDiagram`: [mermaid-ascii](https://github.com/AlexanderGrooff/mermaid-ascii)
+  (without it you get the mermaid source). `;g` needs a treesitter parser for the language
   (changes elsewhere show as "top level"). Edges come from the LSP server: its call hierarchy
   (clangd, pyright, rust-analyzer, gopls), else go-to-definition on each call site
   (lua-language-server). With no server, a call counts only when it names a changed function

@@ -172,8 +172,12 @@ function M.head(root)
 	return out and vim.trim(out) or nil
 end
 
--- Tracked files differ from HEAD (untracked files do not move any committed line).
-function M.dirty(root)
+-- Tracked files differ from HEAD (untracked files do not move any committed line). With a
+-- path: that file is not as HEAD has it, untracked included.
+function M.dirty(root, path)
+	if path then
+		return vim.trim(M.git(root, { "status", "--porcelain", "--", path }) or "") ~= ""
+	end
 	return vim.system(M.cmd(root, { "diff", "--quiet", "HEAD" })):wait().code ~= 0
 end
 
