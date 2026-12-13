@@ -67,10 +67,7 @@ function M.show(file)
 		return notify("no ```mermaid block at the cursor", vim.log.levels.WARN)
 	end
 	local out, err = M.ascii(src)
-	if not out then
-		return notify(table.concat(err, "\n"), vim.log.levels.WARN)
-	end
-	M.window(out)
+	M.window(out or vim.list_extend(vim.list_extend(err, { "" }), src)) -- no drawing: why, then the source
 end
 
 return M

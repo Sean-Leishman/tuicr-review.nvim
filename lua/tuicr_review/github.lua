@@ -241,6 +241,7 @@ end
 local function note(c, extra)
 	return vim.tbl_extend("force", {
 		id = c.databaseId,
+		node_id = c.id, -- what a draft's id becomes once published
 		body = c.body,
 		created_at = c.createdAt,
 		author = { username = c.author and c.author.login or "ghost" },

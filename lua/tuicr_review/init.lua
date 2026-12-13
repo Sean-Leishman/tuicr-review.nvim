@@ -103,6 +103,7 @@ local function popup_mode()
 	return vim.env.REVIEW_SESSION_OUT ~= nil and vim.env.REVIEW_SESSION_OUT ~= ""
 end
 
+-- One line per review opened (tuicr-popup sends them all when nvim exits).
 local function popup_report(text)
 	local f = io.open(vim.env.REVIEW_SESSION_OUT, "a")
 	if f then
@@ -299,7 +300,12 @@ local function in_view(t)
 	if t.remote then
 		return S.view.commit == nil
 	end
-	return t.commit == (S.view.commit and S.view.commit.sha)
+	if t.commit ~= (S.view.commit and S.view.commit.sha) then
+		return false
+	end
+	-- a range of commits ends at its newest one: the base it was made against tells them apart
+	local base = t.commit and t.anchor and t.anchor.base
+	return not base or base == S.view.commit.parent
 end
 
 local function folded(t)
@@ -782,9 +788,12 @@ local function follow_code(list)
 					text[key] = vim.api.nvim_buf_get_lines(S.old_buf, 0, -1, false)
 				end
 			else
-				local buf = vim.fn.bufnr(S.view.root .. "/" .. t.path)
+				local file = S.view.root .. "/" .. t.path
+				local buf = vim.fn.bufnr(file)
 				if buf ~= -1 and vim.api.nvim_buf_is_loaded(buf) then
 					text[key] = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+				elseif vim.fn.filereadable(file) == 1 then -- not open: from disk, so publishing sees moves too
+					text[key] = vim.fn.readfile(file)
 				end
 			end
 		end
@@ -840,7 +849,7 @@ local function render()
 	})
 	for _, t in ipairs(S.threads) do
 		if t.anchor and t.start_line then
-			t.made = { head = t.anchor.head, base = t.anchor.base, uncommitted = t.anchor.uncommitted, start_line = t.start_line, end_line = t.end_line }
+			t.made = { head = t.anchor.head, tree = t.anchor.tree, base = t.anchor.base, uncommitted = t.anchor.uncommitted, start_line = t.start_line, end_line = t.end_line }
 		elseif S.view.at and t.made and t.made.start_line then
 			t.start_line, t.end_line = t.made.start_line, t.made.end_line -- GitLab's original position
 		end
@@ -950,11 +959,26 @@ end
 apply_remote = function(got)
 	local mr = S.mr
 	local remote = {}
-	local mine = {} -- published text -> local comment id
+	-- Your published comments, to show each once as your local thread: by the id the forge
+	-- keeps of the draft (GitHub: the comment's node id, or the review its body went into),
+	-- else by text, one discussion per comment even when two say the same.
+	local mine, by_draft, taken = {}, {}, {}
 	for _, c in ipairs(S.comments) do
 		local p = S.gl.posted[c.id]
 		if p and p.published then
-			mine[vim.trim(c.content)] = c.id
+			local text = vim.trim(c.content)
+			mine[text] = mine[text] or {}
+			table.insert(mine[text], c.id)
+			local review = tostring(p.draft_id):match("^body:([^:]+):")
+			local key = review and ("review:" .. review) or tostring(p.draft_id)
+			by_draft[key] = by_draft[key] or c.id
+		end
+	end
+	local function take(text)
+		for _, id in ipairs(mine[text or ""] or {}) do
+			if not taken[id] then
+				return id
+			end
 		end
 	end
 	local linked = {}
@@ -988,11 +1012,15 @@ apply_remote = function(got)
 		if first then
 			local body = vim.trim(first.body or "")
 			-- Your comment as posted, after a `file:line` quote, or with your replies after it.
-			local own = mine[body] or mine[body:match("^`[^\n]*`\n\n(.*)$") or ""]
-			for text, id in pairs(mine) do
+			local own = by_draft[first.node_id or ""] or by_draft[d.id]
+			own = (own and not taken[own]) and own or take(body) or take(body:match("^`[^\n]*`\n\n(.*)$"))
+			for text in pairs(mine) do
 				if not own and vim.startswith(body, text .. "\n\n") then
-					own = id
+					own = take(text)
 				end
+			end
+			if own then
+				taken[own] = true
 			end
 			local replies = {}
 			for i, n in ipairs(notes) do
@@ -1279,8 +1307,10 @@ local function activate(buf)
 	-- Enough to undo this even if the review's own state is lost (see leftovers()).
 	vim.b[buf].tuicr_review_ro = {
 		modifiable = st.modifiable,
+		-- with the buffer's own map it replaced, when that survives a b: variable (a Lua
+		-- callback does not)
 		maps = vim.tbl_map(function(m)
-			return { m.mode, m.lhs }
+			return { m.mode, m.lhs, m.prev and not m.prev.callback and m.prev or nil }
 		end, st.maps),
 	}
 end
@@ -1496,7 +1526,7 @@ function M.select_commit(i, to)
 		vim.cmd("checktime")
 		S.view = { root = wt, base = c.parent, commit = c, files = files }
 	else
-		S.view = { root = S.root, base = S.base, files = S.files }
+		S.view = { root = S.root, base = S.base, files = graph_order(vim.list_slice(S.files)) }
 	end
 	M.open_file(1)
 end
@@ -1586,14 +1616,15 @@ local function show_made(t)
 	if not (m and m.head) then
 		return notify("Not known what this was made on (made before the plugin kept that)")
 	end
-	if m.uncommitted and t.anchor then
+	local sha = m.tree or m.head
+	if m.uncommitted and not m.tree and t.anchor then
 		return notify(("Made on uncommitted changes, in no commit. The lines were:\n%s"):format(table.concat(t.anchor.lines, "\n")))
 	end
-	local ok, err = git.ensure_commit(S.root, m.head, forge.remote)
+	local ok, err = git.ensure_commit(S.root, sha, forge.remote)
 	if not ok then
 		return notify(err, vim.log.levels.ERROR)
 	end
-	local wt, werr, ours = git.worktree(S.root, m.head)
+	local wt, werr, ours = git.worktree(S.root, sha)
 	if not wt then
 		return notify(werr, vim.log.levels.ERROR)
 	end
@@ -1601,7 +1632,7 @@ local function show_made(t)
 		S.worktree = wt
 	end
 	local base = m.base or (m.head .. "^")
-	local files = git.changed_files(S.root, base, m.head)
+	local files = git.changed_files(S.root, base, sha)
 	if not files or #files == 0 then
 		return notify("That commit changes nothing against its base")
 	end
@@ -1928,6 +1959,11 @@ local function leftovers()
 				end)
 				for _, m in ipairs(ro.maps or {}) do
 					pcall(vim.keymap.del, m[1], m[2], { buffer = buf })
+					if m[3] then
+						pcall(vim.api.nvim_buf_call, buf, function()
+							vim.fn.mapset(m[1], false, m[3])
+						end)
+					end
 				end
 				vim.b[buf].tuicr_review_ro = nil
 			end
@@ -2098,7 +2134,7 @@ local function input(title, on_submit, initial, thread)
 	vim.wo[win].winhighlight = FLOAT_WINHL
 	-- Grow with the comment (wrapped lines count), from 6 rows up to most of the screen.
 	local function fit()
-		if not vim.api.nvim_win_is_valid(win) then
+		if not (vim.api.nvim_win_is_valid(win) and vim.api.nvim_buf_is_valid(buf)) then
 			return
 		end
 		local rows = 1
@@ -2216,6 +2252,8 @@ function M.comment(line1, line2)
 		base = S.view.base,
 		-- the range view's new side is the working tree: the lines may be in no commit yet
 		uncommitted = not (S.view.at or S.view.commit) and t.side ~= "old" and git.dirty(S.view.root, t.file) or nil,
+		-- made on uncommitted work: a commit of the tree as it is, so ;m can show it later
+		tree = not (S.view.at or S.view.commit) and S.dirty and git.snapshot(S.root) or nil,
 	}
 	local where = t.line == t.end_line and tostring(t.line) or (t.line .. "-" .. t.end_line)
 	input(("%s:%s%s"):format(t.file, where, t.side == "old" and " [old]" or ""), function(text)
@@ -2316,7 +2354,10 @@ local function delete_from(list)
 			end
 			forge.save(S.session, S.gl)
 		end
-		session.delete(S.session, n.id, function(_, err)
+		local by_age = vim.tbl_map(function(c)
+			return c.id
+		end, S.comments) -- refresh sorts them oldest first
+		session.delete(S.session, n.id, by_age, function(_, err)
 			if err then
 				notify("tuicr: " .. err, vim.log.levels.ERROR)
 			end
@@ -3288,10 +3329,12 @@ end
 
 -- Paste text into the Claude pane of this tmux session (no Enter), or copy it when there is
 -- no single such pane.
-local function to_claude(out)
+-- sent: tuicr-popup has marked the comments sent, so a copy that never reaches Claude should say so.
+local function to_claude(out, sent)
 	vim.fn.setreg("+", out)
+	local marked = sent and "; its comments now count as sent (edit one to send it again)" or ""
 	if not vim.env.TMUX then
-		return notify("Review copied to the clipboard")
+		return notify("Review copied to the clipboard" .. marked)
 	end
 	local panes = vim.system({ "tmux", "list-panes", "-s", "-F", "#{pane_id} #{pane_current_command}" }, { text = true }):wait()
 	local claude = {}
@@ -3301,7 +3344,7 @@ local function to_claude(out)
 		end
 	end
 	if #claude ~= 1 then
-		return notify(("Review copied to the clipboard (%d Claude panes in this tmux session)"):format(#claude))
+		return notify(("Review copied to the clipboard (%d Claude panes in this tmux session)%s"):format(#claude, marked))
 	end
 	vim.system({ "tmux", "load-buffer", "-b", "review", "-" }, { stdin = out }):wait()
 	vim.system({ "tmux", "paste-buffer", "-p", "-d", "-b", "review", "-t", claude[1] }):wait()
@@ -3329,7 +3372,7 @@ local function deliver(only)
 				return notify(out ~= "" and out or vim.trim(r.stderr or "send failed"), vim.log.levels.WARN)
 			end
 			refresh()
-			to_claude(out)
+			to_claude(out, true)
 		end)
 	end)
 end
@@ -3428,9 +3471,25 @@ function M.publish()
 	for _, c in ipairs(S.commits) do
 		parents[c.sha] = c.parent
 	end
+	local first_of_thread = {}
+	for _, t in ipairs(S.threads) do
+		first_of_thread[t.key:match("^t:(.+)") or ""] = t
+	end
+	local anchors = S.thread_state.anchors
 	for _, c in ipairs(pending) do
-		if c.commit and parents[c.commit] then
-			c.refs = { base_sha = parents[c.commit], start_sha = parents[c.commit], head_sha = c.commit }
+		-- where its code is now (follow_code), as GitLab keeps its own comments with their code
+		local t = first_of_thread[c.id]
+		if t and t.outdated and c.start_line then
+			-- quoted as a line GitLab refuses is, which apply_remote links back to your comment
+			c.content = ("`%s:%s, changed since`\n\n%s"):format(c.path, c.start_line, c.content)
+			c.start_line = nil
+		elseif t and t.stored then
+			c.start_line, c.end_line = t.start_line, t.end_line
+		end
+		-- a comment made on a range of commits has that range's base
+		local base = c.commit and (anchors[c.id] or anchors[S.thread_state.parents[c.id] or ""] or {}).base or parents[c.commit]
+		if c.commit and base then
+			c.refs = { base_sha = base, start_sha = base, head_sha = c.commit }
 		elseif c.commit or (c.side == "old" and not base_ok) then
 			c.start_line = nil -- lines from a commit or base outside this MR: post as a quoted note
 		end
