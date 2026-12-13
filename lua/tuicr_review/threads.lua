@@ -116,6 +116,11 @@ function M.build(ctx)
 		if is_agent(c.author) then
 			note.kind, note.author = "agent", (c.author or ""):gsub("^agent:%s*", "")
 			table.insert(note.tags, "ai-generated")
+			-- newer than the last time a review of this session closed (both UTC, ISO)
+			if not ctx.seen or (c.created_at or ""):sub(1, 19) > ctx.seen:sub(1, 19) then
+				table.insert(note.tags, "new")
+				t.unread = (t.unread or 0) + 1
+			end
 		else
 			note.kind, note.mine = "user", true
 			if c.author == nil or c.author == "user" then
@@ -204,12 +209,17 @@ function M.lines(t, width, folded, opts)
 	if t.draft then
 		table.insert(states, "draft")
 	end
+	if t.unread then
+		table.insert(states, t.unread == 1 and "new reply" or (t.unread .. " new replies"))
+	end
 	if t.resolved then
 		table.insert(states, "resolved")
 	end
 	if t.outdated then
 		table.insert(states, "outdated")
-		if t.made and t.made.head then
+		if t.made and t.made.uncommitted then
+			table.insert(states, "made on uncommitted changes")
+		elseif t.made and t.made.head then
 			table.insert(states, "made on " .. t.made.head:sub(1, 8))
 		end
 	end

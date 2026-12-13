@@ -180,12 +180,13 @@ end
 --   resolved  { [first id] = true }, local threads you resolved
 --   anchors   { [id] = { lines, head, base } }: the code a comment was made on, and where
 --   versions  { { sha, base, at } }: each HEAD the review has seen, oldest first
+--   seen      when a review of this session last closed: agent notes after it are new
 local function threads_path(path)
 	return (path:gsub("%.json$", "")) .. ".threads.json"
 end
 
 function M.thread_state(path)
-	local state = { parents = {}, resolved = {}, anchors = {}, versions = {} }
+	local state = { parents = {}, resolved = {}, anchors = {}, versions = {}, seen = nil }
 	local f = io.open(threads_path(path))
 	if f then
 		local ok, v = pcall(vim.json.decode, f:read("*a"))
@@ -195,7 +196,7 @@ function M.thread_state(path)
 				v = { parents = v }
 			end
 			state.parents, state.resolved = v.parents or {}, v.resolved or {}
-			state.anchors, state.versions = v.anchors or {}, v.versions or {}
+			state.anchors, state.versions, state.seen = v.anchors or {}, v.versions or {}, v.seen
 		end
 	end
 	return state
@@ -207,6 +208,7 @@ local function save_thread_state(path, state)
 		resolved = next(state.resolved) and state.resolved or vim.empty_dict(),
 		anchors = next(state.anchors) and state.anchors or vim.empty_dict(),
 		versions = state.versions,
+		seen = state.seen,
 	}
 	write_atomic(threads_path(path), vim.json.encode(out))
 end
@@ -226,6 +228,12 @@ end
 function M.set_anchor(path, id, anchor)
 	local state = M.thread_state(path)
 	state.anchors[id] = anchor
+	save_thread_state(path, state)
+end
+
+function M.set_seen(path)
+	local state = M.thread_state(path)
+	state.seen = os.date("!%Y-%m-%dT%H:%M:%SZ")
 	save_thread_state(path, state)
 end
 
