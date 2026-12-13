@@ -181,12 +181,13 @@ end
 --   anchors   { [id] = { lines, head, base } }: the code a comment was made on, and where
 --   versions  { { sha, base, at } }: each HEAD the review has seen, oldest first
 --   seen      when a review of this session last closed: agent notes after it are new
+--   audience  { [first id] = "forge" }: threads for GitLab/GitHub; the rest are for the agent
 local function threads_path(path)
 	return (path:gsub("%.json$", "")) .. ".threads.json"
 end
 
 function M.thread_state(path)
-	local state = { parents = {}, resolved = {}, anchors = {}, versions = {}, seen = nil }
+	local state = { parents = {}, resolved = {}, anchors = {}, versions = {}, audience = {}, seen = nil }
 	local f = io.open(threads_path(path))
 	if f then
 		local ok, v = pcall(vim.json.decode, f:read("*a"))
@@ -196,7 +197,7 @@ function M.thread_state(path)
 				v = { parents = v }
 			end
 			state.parents, state.resolved = v.parents or {}, v.resolved or {}
-			state.anchors, state.versions, state.seen = v.anchors or {}, v.versions or {}, v.seen
+			state.anchors, state.versions, state.audience, state.seen = v.anchors or {}, v.versions or {}, v.audience or {}, v.seen
 		end
 	end
 	return state
@@ -207,6 +208,7 @@ local function save_thread_state(path, state)
 		parents = next(state.parents) and state.parents or vim.empty_dict(),
 		resolved = next(state.resolved) and state.resolved or vim.empty_dict(),
 		anchors = next(state.anchors) and state.anchors or vim.empty_dict(),
+		audience = next(state.audience) and state.audience or vim.empty_dict(),
 		versions = state.versions,
 		seen = state.seen,
 	}
@@ -222,6 +224,12 @@ end
 function M.set_resolved(path, thread, resolved)
 	local state = M.thread_state(path)
 	state.resolved[thread] = resolved or nil
+	save_thread_state(path, state)
+end
+
+function M.set_audience(path, thread, audience)
+	local state = M.thread_state(path)
+	state.audience[thread] = audience
 	save_thread_state(path, state)
 end
 
@@ -308,8 +316,9 @@ function M.delete(path, id, by_age, cb)
 			if heir then
 				state.anchors[heir] = state.anchors[heir] or state.anchors[id]
 				state.resolved[heir] = state.resolved[id]
+				state.audience[heir] = state.audience[id]
 			end
-			state.parents[id], state.anchors[id], state.resolved[id] = nil, nil, nil
+			state.parents[id], state.anchors[id], state.resolved[id], state.audience[id] = nil, nil, nil, nil
 			save_thread_state(path, state)
 		end
 		cb(out, err)

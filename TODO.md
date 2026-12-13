@@ -99,5 +99,8 @@ copy (tuicr 0.30, sessions by path) differs.
   Claude says its comments now count as sent.
 - [ ] `;S` sends no GitLab/GitHub threads; `;s` sends the one at the cursor. Decide whether `;S`
   should add the threads you replied to.
-- [ ] Tests: a fake `gh`; `;g`, `:ReviewDiagram`, `o`/`O`, m/M, C, `;c`, `;t`, R, `;P`, `;S`.
+- [x] Tests: a fake `gh` (`test/github.sh`); `;g`, `:ReviewDiagram`, `o`/`O`, m/M, C, `;c`, `;t`,
+  R, `;S`; publishing where code moved; the real tuicr-popup prompt when installed.
+- [ ] A test of popup mode (`TUICR_UI=nvim tuicr-popup`, `:cq`, two reviews): needs tmux.
+- [x] Each thread is for the agent (`c`) or the MR/PR (`gc`), shown in its header; `;a` switches.
 - [ ] README: GitLab-only wording left (tagline, `R`, `<leader>cs`), "nothing makes jj snapshot".

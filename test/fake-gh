@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Stands in for `gh api` in the GitHub test: canned PR #1 of o/r, every call logged.
+# Env: GH_LOG (request log), GH_STATE (dir: the pending review; fail-submit makes submitting
+# fail), PR_BASE / PR_FIRST / PR_HEAD (main, the PR's first commit, its head).
+set -euo pipefail
+[[ $1 == api ]] || { echo "fake gh: only api" >&2; exit 2; }
+shift
+method=GET path= input=
+while (($#)); do
+	case $1 in
+		--method) method=$2; shift 2 ;;
+		--input) input=$(cat); shift 2 ;;
+		*) path=$1; shift ;;
+	esac
+done
+printf '%s %s %s\n' "$method" "$path" "$input" >> "$GH_LOG"
+pr='{"number":1,"node_id":"PR1","state":"open","title":"Fix f","user":{"login":"alice"},"html_url":"https://github.com/o/r/pull/1","head":{"ref":"feature","sha":"'$PR_HEAD'"},"base":{"ref":"main","sha":"'$PR_BASE'"}}'
+none='{"data":{"x":{"clientMutationId":null}}}'
+
+graphql() {
+	local q
+	q=$(jq -r .query <<<"$input")
+	case $q in
+		*"reviewThreads(first"*)
+			echo '{"data":{"viewer":{"login":"me"},"repository":{"pullRequest":{"reactionGroups":[],
+				"reviewThreads":{"nodes":[{"id":"T1","isResolved":false,"viewerCanResolve":true,"viewerCanUnresolve":false,"isOutdated":false,
+					"path":"f.lua","diffSide":"RIGHT","startDiffSide":null,"line":6,"startLine":null,"originalLine":6,"originalStartLine":null,"subjectType":"LINE",
+					"comments":{"nodes":[{"id":"C201","databaseId":201,"body":"Why 5?","createdAt":"2026-12-07T10:00:00Z","author":{"login":"bob"},
+						"reactionGroups":[],"state":"SUBMITTED","originalCommit":{"oid":"'$PR_HEAD'"}}]}}]},
+				"comments":{"nodes":[{"id":"IC301","databaseId":301,"body":"Looks good overall","createdAt":"2026-12-07T10:00:00Z","author":{"login":"bob"},"reactionGroups":[]}]},
+				"reviews":{"nodes":[]}}}}}' ;;
+		*"reviews(states: PENDING"*)
+			if [[ -f $GH_STATE/pending ]]; then
+				echo '{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[{"id":"PRR1","body":""}]}}}}}'
+			else
+				echo '{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[]}}}}}'
+			fi ;;
+		*"addPullRequestReview("*)
+			touch "$GH_STATE/pending"
+			echo '{"data":{"addPullRequestReview":{"pullRequestReview":{"id":"PRR1","body":""}}}}' ;;
+		*"addPullRequestReviewThreadReply("*) echo '{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"C'$RANDOM'"}}}}' ;;
+		*"addPullRequestReviewThread("*) echo '{"data":{"addPullRequestReviewThread":{"thread":{"comments":{"nodes":[{"id":"C'$RANDOM'"}]}}}}}' ;;
+		*"submitPullRequestReview("*)
+			if [[ -f $GH_STATE/fail-submit ]]; then
+				echo '{"errors":[{"message":"submit refused"}]}'
+			else
+				rm -f "$GH_STATE/pending"
+				echo "$none"
+			fi ;;
+		*"resolveReviewThread("* | *"unresolveReviewThread("*) echo "$none" ;;
+		*"timelineItems("*)
+			echo '{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[
+				{"__typename":"PullRequestCommit","commit":{"oid":"'$PR_FIRST'","committedDate":"2026-12-06T10:00:00Z"}},
+				{"__typename":"PullRequestCommit","commit":{"oid":"'$PR_HEAD'","committedDate":"2026-12-07T10:00:00Z"}}]}}}}}' ;;
+		*) echo "fake gh: no reply for graphql $q" >&2; exit 1 ;;
+	esac
+}
+
+case "$method $path" in
+	"GET user") echo '{"login":"me"}' ;;
+	"GET repos/o/r/pulls?"*) echo "[$pr]" ;;
+	"GET repos/o/r/pulls/1") echo "$pr" ;;
+	"GET repos/o/r/compare/"*) echo '{"merge_base_commit":{"sha":"'$PR_BASE'"}}' ;;
+	"GET repos/o/r/commits/"*/pulls) echo "[$pr]" ;;
+	"GET repos/o/r/"*/reactions\?*) echo '[]' ;;
+	"POST repos/o/r/"*/reactions) echo '{"id":1}' ;;
+	"DELETE repos/o/r/"*/reactions/*) echo '' ;;
+	"POST repos/o/r/issues/1/comments") echo '{"id":302}' ;;
+	"PATCH repos/o/r/pulls/comments/"* | "PATCH repos/o/r/issues/comments/"*) echo '{}' ;;
+	"POST graphql") graphql ;;
+	*) echo "fake gh: no reply for $method $path" >&2; exit 1 ;;
+esac
