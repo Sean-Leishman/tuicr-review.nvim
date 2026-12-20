@@ -39,9 +39,9 @@ local function shadow_dir(root, store)
 	return dir
 end
 
--- jj's current operations: @- can only move when they change, and reading them is a stat
--- where asking jj is a process. A workspace's .jj/repo is a file naming the repo.
-local function op_heads(root)
+-- A jj working copy's repo dir: .jj/repo, or for a `jj workspace add` workspace the repo that
+-- file names.
+local function jj_repo(root)
 	local repo = root .. "/.jj/repo"
 	local st = vim.uv.fs_stat(repo)
 	if st and st.type == "file" then
@@ -52,6 +52,30 @@ local function op_heads(root)
 		end
 		repo = to:sub(1, 1) == "/" and to or vim.fs.normalize(root .. "/.jj/" .. to)
 	end
+	return repo
+end
+
+-- What a directory is a checkout of: jj's repo dir, shared by every workspace, and git's
+-- common dir, shared by every worktree. Two directories sharing either are one repo.
+function M.repo_ids(dir)
+	local ids = {}
+	local jj = vim.fs.find(".jj", { upward = true, path = dir, type = "directory" })[1]
+	local repo = jj and vim.uv.fs_realpath(jj_repo(vim.fs.dirname(jj)))
+	if repo then
+		ids[repo] = true
+	end
+	local common = run({ "git", "-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir" })
+	common = common and vim.uv.fs_realpath(vim.trim(common))
+	if common then
+		ids[common] = true
+	end
+	return ids
+end
+
+-- jj's current operations: @- can only move when they change, and reading them is a stat
+-- where asking jj is a process.
+local function op_heads(root)
+	local repo = jj_repo(root)
 	local names = {}
 	for name in vim.fs.dir(repo .. "/op_heads/heads") do
 		table.insert(names, name)
@@ -114,16 +138,7 @@ end
 -- The git store of a jj repo: .jj/repo (or the repo a workspace's .jj/repo file names),
 -- then store/git_target, a path relative to the store.
 local function jj_store(root)
-	local repo = root .. "/.jj/repo"
-	local st = vim.uv.fs_stat(repo)
-	if st and st.type == "file" then
-		local f = io.open(repo)
-		local target = f and vim.trim(f:read("*a")) or ""
-		if f then
-			f:close()
-		end
-		repo = target:sub(1, 1) == "/" and target or (root .. "/.jj/" .. target)
-	end
+	local repo = jj_repo(root)
 	local f = io.open(repo .. "/store/git_target")
 	if not f then
 		return nil

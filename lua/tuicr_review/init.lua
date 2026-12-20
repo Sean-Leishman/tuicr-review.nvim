@@ -54,6 +54,7 @@ M.config = {
 		prev_hunk = "[",
 		next_commit = ")",
 		prev_commit = "(",
+		commits = ";l", -- pick a commit from a list
 		reviewed = "r",
 		refresh = "R",
 		focus_next = "<Tab>",
@@ -301,8 +302,13 @@ local function in_view(t)
 	if S.view.at then -- the code as a comment was made: the threads made on it
 		return t.made ~= nil and t.made.head == S.view.at
 	end
+	if S.view.commit and (t.remote or not t.commit) then
+		-- a thread on the whole range (yours, or the MR's) with one commit on screen: shown
+		-- where that commit has the code it is about
+		return t.anchor ~= nil and not t.outdated
+	end
 	if t.remote then
-		return S.view.commit == nil
+		return true
 	end
 	if t.commit ~= (S.view.commit and S.view.commit.sha) then
 		return false
@@ -435,6 +441,35 @@ local function counts()
 	return per_file, general
 end
 
+-- Your comments still to go: to the agent (;S) and to the MR/PR (;P, drafts made elsewhere too).
+local function outbox()
+	local unsent, unpublished = 0, 0
+	for _, t in ipairs(S.threads) do
+		if t.draft then
+			unpublished = unpublished + 1
+		end
+		for _, n in ipairs(t.notes) do
+			if n.mine and n.id and not n.done then
+				if t.forge then
+					unpublished = unpublished + 1
+				elseif not t.resolved then -- a resolved thread is not sent
+					unsent = unsent + 1
+				end
+			end
+		end
+	end
+	return unsent, unpublished
+end
+
+-- " 2" for a commit with two threads made on it, else "".
+local function commit_threads(c)
+	local n = 0
+	for _, t in ipairs(S.threads) do
+		n = n + (t.commit == c.sha and 1 or 0)
+	end
+	return n > 0 and (" " .. n) or ""
+end
+
 local function clip(text, width)
 	if vim.fn.strdisplaywidth(text) <= width then
 		return text
@@ -474,6 +509,16 @@ local function render_panel()
 	if unread > 0 then
 		add(("%d new %s  m next"):format(unread, unread == 1 and "reply" or "replies"), "ReviewNew")
 	end
+	local unsent, unpublished = outbox()
+	if unsent > 0 then
+		add(("%d for the agent  %s sends"):format(unsent, M.config.keys.send or ":ReviewSend"), "ReviewSign")
+	end
+	if unpublished > 0 then
+		add(("%d for %s  %s publishes"):format(unpublished, forge.name, M.config.keys.publish or ":ReviewPublish"), "ReviewSign")
+	end
+	if S.loading then
+		add(("loading %s threads …"):format(forge.name), "ReviewMeta")
+	end
 	if S.view.since or S.view.at then
 		add("")
 		add(S.view.since and ("● since %s %s"):format(S.view.since.label, S.view.since.sha:sub(1, 8)) or ("● as commented on " .. S.view.at:sub(1, 8)), "ReviewCurrent")
@@ -481,12 +526,17 @@ local function render_panel()
 	end
 	if #S.commits > 1 then
 		add("")
-		add(("Commits %d  ( )  V+<CR> range"):format(#S.commits), "ReviewHeader")
+		add(("Commits %d  ( ) %s V+<CR>"):format(#S.commits, M.config.keys.commits or ""), "ReviewHeader")
 		add((S.view.commit and "  " or "● ") .. "all commits", S.view.commit == nil and "ReviewCurrent" or nil, { commit = 0 })
 		local range = S.view.commit and S.view.commit.range
 		for i, c in ipairs(S.commits) do
 			local current = S.view.commit == c or (range and i >= range[1] and i <= range[2])
-			add(("%s%s %s"):format(current and "● " or "  ", c.change or c.sha:sub(1, 8), c.subject), current and "ReviewCurrent" or nil, { commit = i })
+			local n = commit_threads(c) -- kept in sight: the subject gives way
+			add(clip(("%s%s %s"):format(current and "● " or "  ", c.change or c.sha:sub(1, 8), c.subject), width - #n) .. n, current and "ReviewCurrent" or nil, { commit = i })
+			if n ~= "" then
+				local len = #lines[#lines]
+				table.insert(marks, { #lines - 1, len - #n, len, "ReviewSign" })
+			end
 		end
 	end
 	local per_file, general = counts()
@@ -806,7 +856,9 @@ local function follow_code(list)
 	for _, t in ipairs(list) do
 		local a = t.anchor
 		local lines = a and a.lines and #a.lines > 0 and t.start_line and in_view(t) and lines_of(t)
-		if lines then
+		if lines == false and t.side ~= "old" and (t.remote or (S.view.commit and not t.commit)) then
+			t.outdated = true -- the file is not in the tree on screen
+		elseif lines then
 			local n = #a.lines
 			local function holds(row)
 				for k = 1, n do
@@ -854,7 +906,11 @@ local function render()
 		mr = S.mr,
 	})
 	for _, t in ipairs(S.threads) do
-		if t.anchor and t.start_line then
+		if t.remote and t.at then -- kept between draws: back to where the forge has it
+			t.start_line, t.end_line, t.stored = t.at[1], t.at[2], nil
+			t.outdated = not t.anchor and t.at[3] or nil -- with its code known, follow_code decides
+		end
+		if t.anchor and t.start_line and not t.remote then
 			t.made = { head = t.anchor.head, tree = t.anchor.tree, base = t.anchor.base, uncommitted = t.anchor.uncommitted, start_line = t.start_line, end_line = t.end_line }
 		elseif S.view.at and t.made and t.made.start_line then
 			t.start_line, t.end_line = t.made.start_line, t.made.end_line -- GitLab's original position
@@ -953,8 +1009,11 @@ local function load_remote(done)
 		return done()
 	end
 	local review = S
+	S.loading = true
+	render_panel()
 	forge.load_remote(S.root, S.mr, S.me, function(got)
 		if S == review then
+			S.loading = nil
 			apply_remote(got)
 			done()
 		end
@@ -987,7 +1046,7 @@ apply_remote = function(got)
 			end
 		end
 	end
-	local linked = {}
+	local linked, code = {}, {}
 	local function anchor(t, pos)
 		if not pos or not pos.new_path then
 			return t
@@ -1001,6 +1060,14 @@ apply_remote = function(got)
 		end
 		t.path, t.side, t.start_line, t.end_line = pos.new_path, side, first, line
 		t.outdated = pos.head_sha ~= mr.diff_refs.head_sha
+		t.at = { first, line, t.outdated }
+		-- the code it is on, so it follows that code like your own comments (and into a commit's view)
+		local sha, path = side == "old" and pos.base_sha or pos.head_sha, side == "old" and (pos.old_path or pos.new_path) or pos.new_path
+		if first and sha then
+			code[sha .. ":" .. path] = code[sha .. ":" .. path] or git.show(S.root, sha, path)
+			local lines = vim.list_slice(code[sha .. ":" .. path], first, line)
+			t.anchor = #lines > 0 and { lines = lines } or nil
+		end
 		return t
 	end
 	S.me = S.me or (got.me and got.me.username)
@@ -1009,6 +1076,9 @@ apply_remote = function(got)
 	local discussions = got.discussions
 	if not discussions then
 		notify(forge.name .. ": " .. tostring(got.discussions_err), vim.log.levels.WARN)
+	end
+	if #(discussions or {}) >= 100 then
+		notify(("%s: only the first 100 threads are loaded; the rest are not shown"):format(forge.name), vim.log.levels.WARN)
 	end
 	for _, d in ipairs(discussions or {}) do
 		local notes = vim.tbl_filter(function(n)
@@ -1653,6 +1723,35 @@ local function show_made(t)
 	M.open_file(1)
 end
 
+-- The commits as a list to pick from, wherever you are (the panel has the same list).
+function M.pick_commit()
+	if not S then
+		return
+	end
+	if #S.commits == 0 then
+		return notify("No commits in this review: only uncommitted changes")
+	end
+	local items = { 0 }
+	for i in ipairs(S.commits) do
+		table.insert(items, i)
+	end
+	picker.select(items, {
+		prompt = "Show commit",
+		format_item = function(i)
+			local c = S.commits[i]
+			if not c then
+				return ("all %d commits"):format(#S.commits)
+			end
+			local n = commit_threads(c)
+			return ("%d/%d  %s  %s%s"):format(i, #S.commits, c.change or c.sha:sub(1, 8), c.subject, n ~= "" and ("  [" .. vim.trim(n) .. " threads]") or "")
+		end,
+	}, function(i)
+		if i then
+			M.select_commit(i)
+		end
+	end)
+end
+
 function M.step_commit(d)
 	if not S or #S.commits == 0 then
 		return
@@ -1887,6 +1986,18 @@ start = function(root, base, used, mr)
 	M.open_file(1)
 	watch()
 	refresh(true)
+	-- Opened without naming it (`:Review main`): the open MR/PR this checkout is the head of, so
+	-- its threads show and ;P knows where to go.
+	if not mr and S.head and vim.trim(git.git(root, { "config", "--get", "remote." .. f.remote .. ".url" }, true) or "") ~= "" then
+		local review = S
+		f.for_head_async(root, S.head, function(found)
+			if found and S == review and not S.mr then
+				S.mr, S.gl.mr = found, found
+				f.save(S.session, S.gl)
+				load_remote(render)
+			end
+		end)
+	end
 end
 
 local function teardown(review)
@@ -2400,7 +2511,8 @@ local function reply_to(t)
 	if t.draft then
 		return notify(("A %s draft: publish it first, or edit it in %s"):format(forge.name, forge.name))
 	end
-	input("reply", function(text)
+	local to = t.id and ("%s, posted at once"):format(forge.name) or (t.forge and ("%s, with %s"):format(forge.name, M.config.keys.publish or ":ReviewPublish")) or "agent"
+	input("reply → " .. to, function(text)
 		if t.id then -- a GitLab thread, or your comment published as one
 			local _, err = forge.reply(S.root, S.mr, t.id, text)
 			if err then
@@ -3008,6 +3120,11 @@ function M.jump(d)
 			return pcall(vim.api.nvim_win_set_cursor, 0, { d > 0 and other[1] or other[#other], 0 })
 		end
 	end
+	for _, t in ipairs(S.threads) do
+		if t.unread and t.path and not in_view(t) then
+			return goto_thread(t) -- a new reply on another commit's view
+		end
+	end
 	notify("No other comments")
 end
 
@@ -3036,13 +3153,16 @@ goto_thread = function(t)
 		return
 	end
 	if t.start_line and not in_view(t) then
-		local want = 0
+		local want, from = 0, nil
 		for i, c in ipairs(S.commits) do
 			if c.sha == t.commit then
 				want = i
 			end
+			if t.anchor and c.parent == t.anchor.base then
+				from = i -- made on a range of commits: it starts here
+			end
 		end
-		M.select_commit(want)
+		M.select_commit(from and from < want and from or want, want)
 	end
 	for i, f in ipairs(S.view.files) do
 		if f.path == t.path then
@@ -3297,14 +3417,26 @@ end
 
 -- Sections like tuicr's `?`.
 local HELP = {
-	{ "Navigation", { "next_hunk", "prev_hunk", "next_file", "prev_file", "next_comment", "prev_comment", "next_commit", "prev_commit", "versions", "made", "focus_next", "focus_prev" } },
+	{ "Navigation", { "next_hunk", "prev_hunk", "next_file", "prev_file", "next_comment", "prev_comment", "next_commit", "prev_commit", "commits", "versions", "made", "focus_next", "focus_prev" } },
 	{ "Comments", { "comment", "forge_comment", "audience", "file_comment", "note", "thread", "reply", "edit", "delete", "fold", "fold_all", "threads", "open_links" } },
 	{ "Review", { "layout", "reviewed", "graph", "refresh", "send", "send_thread", "close", "help" } },
 	{ "GitLab and GitHub", { "publish", "resolve", "react", "upvote" } },
 }
 
 function M.help()
-	local lines, seen = { "Review keys, in the review's windows (/ searches, q closes)" }, {}
+	local k = setmetatable({}, { __index = function(_, name)
+		return M.config.keys[name] or "-"
+	end })
+	local lines, seen = {
+		"Review keys, in the review's windows (/ searches, q closes)",
+		"",
+		"A review, start to end",
+		"  1 Open     :Review the agent's work · :Review main a branch · :ReviewMR an MR/PR",
+		("  2 Read     %s files · %s hunks · %s commits, %s picks one · %s marks the file reviewed"):format(k.next_file, k.next_hunk, k.next_commit, k.commits, k.reviewed),
+		("  3 Comment  %s for the agent · %s for the MR/PR · %s switches (the header says which)"):format(k.comment, k.forge_comment, k.audience),
+		("  4 Send     %s to Claude (asks which one) · %s to the MR/PR; the panel counts both"):format(k.send, k.publish),
+		("  5 Again    replies and new code appear here: %s next · %s changes since · %s resolve"):format(k.next_comment, k.versions, k.resolve),
+	}, {}
 	for _, section in ipairs(HELP) do
 		vim.list_extend(lines, { "", section[1] })
 		for _, name in ipairs(section[2]) do
@@ -3330,7 +3462,7 @@ function M.help()
 		"",
 		"Commands",
 		"  :Review [rev]     Review against HEAD (HEAD~1 when clean) or the merge base with rev",
-		"  :ReviewMR [iid]   Check out and review a GitLab MR; also :Review !iid",
+		"  :ReviewMR [iid]   Check out and review a GitLab MR or GitHub PR; also :Review !iid",
 		"  :ReviewThreads    Every thread in one list",
 		"  :ReviewClose      Close the review; always works, even when the review is broken",
 		"  :ReviewHelp       This help",
@@ -3363,28 +3495,83 @@ end
 
 ------------------------------------------------------------------------------- send, publish
 
--- Paste text into the Claude pane of this tmux session (no Enter), or copy it when there is
--- no single such pane.
--- sent: tuicr-popup has marked the comments sent, so a copy that never reaches Claude should say so.
-local function to_claude(out, sent)
-	vim.fn.setreg("+", out)
-	local marked = sent and "; its comments now count as sent (edit one to send it again)" or ""
-	if not vim.env.TMUX then
-		return notify("Review copied to the clipboard" .. marked)
-	end
-	local panes = vim.system({ "tmux", "list-panes", "-s", "-F", "#{pane_id} #{pane_current_command}" }, { text = true }):wait()
-	local claude = {}
-	for id, cmd in (panes.stdout or ""):gmatch("(%%%d+) (%S+)") do
+-- Every tmux pane running Claude, the likeliest first: the one you picked last for this
+-- checkout, then those in it, those in another checkout of the same repo (a git worktree, a
+-- jj workspace), and the rest; within each, this tmux session's first.
+local last_pane = {} -- root -> pane id
+local function claude_panes()
+	local here = vim.trim(vim.system({ "tmux", "display-message", "-p", "#{session_id}" }, { text = true }):wait().stdout or "")
+	local out = vim.system({ "tmux", "list-panes", "-a", "-F", "#{pane_id}\t#{pane_current_command}\t#{session_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_current_path}\t#{pane_title}" }, { text = true }):wait().stdout or ""
+	local mine, same, list = git.repo_ids(S.root), {}, {}
+	for id, cmd, sid, name, path, title in out:gmatch("(%%%d+)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\n]*)") do
 		if cmd == "claude" then
-			table.insert(claude, id)
+			local p = { id = id, name = name, path = path, title = title, where = "another repo", rank = 4 }
+			if path == S.root or vim.startswith(path, S.root .. "/") then
+				p.where, p.rank = "this checkout", 0
+			else
+				if same[path] == nil then
+					same[path] = false
+					for k in pairs(git.repo_ids(path)) do
+						same[path] = same[path] or mine[k] == true
+					end
+				end
+				if same[path] then
+					p.where, p.rank = "this repo, another checkout", 2
+				end
+			end
+			p.rank = id == last_pane[S.root] and -1 or (p.rank + (sid == here and 0 or 1))
+			table.insert(list, p)
 		end
 	end
-	if #claude ~= 1 then
-		return notify(("Review copied to the clipboard (%d Claude panes in this tmux session)%s"):format(#claude, marked))
+	table.sort(list, function(a, b)
+		if a.rank ~= b.rank then
+			return a.rank < b.rank
+		end
+		return a.id < b.id
+	end)
+	return list
+end
+
+-- cb(pane) with the Claude pane to paste into, or cb(nil, why) when it can only be copied.
+-- Nothing when you back out of the choice. A lone pane in this repo is taken as it is.
+local function pick_claude(cb)
+	if not vim.env.TMUX then
+		return cb(nil, "")
+	end
+	local list = claude_panes()
+	if #list == 0 then
+		return cb(nil, " (no Claude pane in tmux)")
+	elseif #list == 1 and list[1].rank <= 3 then
+		return cb(list[1])
+	end
+	table.insert(list, { clipboard = true })
+	picker.select(list, {
+		prompt = "Send to which Claude",
+		format_item = function(p)
+			if p.clipboard then
+				return "none: copy to the clipboard"
+			end
+			-- what it is working on (Claude's pane title) before where it runs
+			return ("[%s%s]  %s  %s  %s"):format(p.where, p.id == last_pane[S.root] and ", last time" or "", p.title, vim.fn.fnamemodify(p.path, ":~"), p.name)
+		end,
+	}, function(p)
+		if p then
+			last_pane[S.root] = p.id
+			cb(not p.clipboard and p or nil, "")
+		end
+	end)
+end
+
+-- Paste text into a Claude pane (no Enter), or copy it when there is none.
+-- sent: tuicr-popup has marked the comments sent, so a copy that never reaches Claude should say so.
+local function to_claude(out, sent, pane, why)
+	vim.fn.setreg("+", out)
+	if not pane then
+		return notify("Review copied to the clipboard" .. why .. (sent and "; its comments now count as sent (edit one to send it again)" or ""))
 	end
 	vim.system({ "tmux", "load-buffer", "-b", "review", "-" }, { stdin = out }):wait()
-	vim.system({ "tmux", "paste-buffer", "-p", "-d", "-b", "review", "-t", claude[1] }):wait()
-	notify("Review pasted into Claude (" .. claude[1] .. "); press Enter there to send")
+	vim.system({ "tmux", "paste-buffer", "-p", "-d", "-b", "review", "-t", pane.id }):wait()
+	notify(("Review pasted into Claude (%s, %s); press Enter there to send"):format(pane.name, pane.where))
 end
 
 -- Build the prompt with `tuicr-popup --deliver` (only: the first comment id of one thread) and
@@ -3401,14 +3588,17 @@ local function deliver(only)
 	if only then
 		vim.list_extend(args, { "--only", only })
 	end
-	vim.system(args, { text = true }, function(r)
-		vim.schedule(function()
-			local out = vim.trim(r.stdout or "")
-			if r.code ~= 0 or out == "" or out:find("^tuicr:") then
-				return notify(out ~= "" and out or vim.trim(r.stderr or "send failed"), vim.log.levels.WARN)
-			end
-			refresh()
-			to_claude(out, true)
+	-- the pane first: tuicr-popup marks the comments sent as it builds the prompt
+	pick_claude(function(pane, why)
+		vim.system(args, { text = true }, function(r)
+			vim.schedule(function()
+				local out = vim.trim(r.stdout or "")
+				if r.code ~= 0 or out == "" or out:find("^tuicr:") then
+					return notify(out ~= "" and out or vim.trim(r.stderr or "send failed"), vim.log.levels.WARN)
+				end
+				refresh()
+				to_claude(out, true, pane, why)
+			end)
 		end)
 	end)
 end
@@ -3456,7 +3646,10 @@ function M.send_thread()
 	end
 	pick_thread(threads_here(), "Send to Claude", function(t)
 		if t.remote then
-			return to_claude(forge_thread_text(t))
+			local text = forge_thread_text(t)
+			return pick_claude(function(pane, why)
+				to_claude(text, false, pane, why)
+			end)
 		end
 		deliver(t.key:match("^t:(.+)"))
 	end)
@@ -3484,6 +3677,9 @@ function M.publish()
 		end
 	end
 	local mr = S.mr
+	if S.view.commit then
+		M.select_commit(0) -- lines are published as the whole range has them, not one commit
+	end
 	if git.head(root) ~= mr.diff_refs.head_sha then
 		return notify(
 			("MR %s%d head is %s but you have %s checked out: run :ReviewMR %d to update"):format(
@@ -3608,6 +3804,8 @@ function M.publish()
 		end
 		forge.save(S.session, S.gl)
 	end
+	render() -- before the message: it can hold the screen until a key
+	vim.cmd.redraw()
 	if #failures > 0 then
 		notify("Some comments did not publish:\n" .. table.concat(failures, "\n"), vim.log.levels.ERROR)
 	else
@@ -3658,6 +3856,7 @@ ACTIONS = {
 	prev_hunk = { fn = function() M.hunk(-1) end, desc = "Previous hunk" },
 	next_commit = { fn = function() M.step_commit(1) end, desc = "Next commit (after the last: all)" },
 	prev_commit = { fn = function() M.step_commit(-1) end, desc = "Previous commit" },
+	commits = { fn = M.pick_commit, desc = "Pick a commit from a list (the panel: V+<CR> for a range)" },
 	reviewed = { fn = M.toggle_reviewed, desc = "Toggle file reviewed" },
 	refresh = { fn = function() refresh(true) end, desc = "Reload comments and GitLab threads" },
 	focus_next = { fn = function() M.focus(1) end, desc = "Next pane (panel, old, new)" },
@@ -3669,7 +3868,7 @@ ACTIONS = {
 	threads = { fn = function() M.pane() end, desc = "Threads pane: every thread, the selected one in full" },
 	graph = { fn = M.graph, desc = "Call graph of the changed functions; files reordered callees first" },
 	open_links = { fn = M.open_links, desc = "Open the thread's images and links in the browser" },
-	send = { fn = M.send, desc = "Send unsent comments to Claude" },
+	send = { fn = M.send, desc = "Send unsent comments to Claude (several sessions: asks which)" },
 	send_thread = { fn = M.send_thread, desc = "Send the thread at the cursor to Claude (a GitLab/GitHub one as context)" },
 	publish = { fn = M.publish, desc = "Publish comments to the GitLab MR" },
 	close = { fn = function() M.close() end, desc = "Close the review" },

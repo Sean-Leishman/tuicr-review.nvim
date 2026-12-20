@@ -24,6 +24,27 @@ Code review in Neovim for agent-written diffs and GitLab merge requests.
   nothing makes jj snapshot. Fetching an MR (then `jj git import`) and worktrees use jj's
   own store.
 
+## Workflow
+
+1. **Open.** `:Review` for what the agent just did, `:Review main` for a branch, `:ReviewMR`
+   to pick an MR/PR from a list. A branch that is the head of an open MR/PR is found on its
+   own: its threads load and `;P` knows where to go.
+2. **Read.** `}` files, `]` hunks, `)` commits (or `;l` to pick one, `V`+`<CR>` in the panel
+   for a range), `r` marks a file reviewed. The MR's threads show in every view, on the code
+   they are about.
+3. **Comment.** `c` for the agent, `gc` for the MR/PR; `;a` switches a thread. Its header says
+   which: `[you → agent]`, `[you → GitLab]`.
+4. **Send.** `;S` to Claude, `;P` to the MR/PR. The panel counts what is waiting for each
+   (`2 for the agent`, `1 for GitLab`).
+5. **Again.** Claude's replies and new code appear as they land: `m` to the next comment, `;v`
+   for what changed since, `x` to resolve.
+
+**Which Claude.** `;S` and `;s` paste into a tmux pane running `claude`, in any tmux session.
+One pane in this repo is used as it is; otherwise you choose, the likeliest first: the one
+you chose last, panes in this checkout, panes in another checkout of the same repo (a
+`git worktree` or a `jj workspace`), then the rest, with this tmux session's ahead in each.
+Backing out sends nothing and marks nothing sent. No tmux or no pane: the clipboard.
+
 ## Layout
 
 ```
@@ -78,6 +99,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `}` / `{` | Next / previous file | `}` / `{` |
 | `j` / `k` | At the last / first line of a file, go on to the next / previous file | |
 | `)` / `(` | Next / previous commit; past the last comes the whole range | `)` / `(` |
+| `;l` | Pick a commit from a list, with the threads made on each | |
 | `V` + `<CR>` | In the panel's commit list: the selected commits as one diff (oldest's parent to newest) | |
 | `;v` | Changes since an earlier version: an MR's pushed versions and every HEAD the review has seen (after Claude's next round, or a rebase) | |
 | `;m` | The code as it was when the thread at the cursor was made, the thread on its own line (also in the threads pane) | |
@@ -87,7 +109,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `;g` | Call graph pane on the right, in the threads pane's place: a tree from callers down to what they call, each changed function numbered in review order (callees first), with its threads and ✓ when the file is reviewed. The function at the cursor is highlighted; the file panel and `}` follow the order. In it, `<CR>` goes to a function, `y` copies the graph as mermaid, `q` closes | |
 | `R` | Reload comments and GitLab threads | (`:e`) |
 | `<Tab>` / `<S-Tab>` | Next / previous pane: panel, old, new | `<Tab>` |
-| `;S` | Send unsent comments to Claude: each with the code it was made on and the thread before it | |
+| `;S` | Send unsent comments to Claude: each with the code it was made on and the thread before it. Several Claude panes: asks which | |
 | `;s` | Send just the thread at the cursor; a GitLab or GitHub thread goes as context (where, code, every note) | |
 | `;P` | Publish your comments to the GitLab MR or GitHub PR | (`:submit`) |
 | `q` | Close the review | (`:q`) |
@@ -173,8 +195,9 @@ Key names are the ones in `require("tuicr_review").config`.
   tree would touch your work. There is one worktree per repo, moved from commit to commit, so
   the language server starts once (a large project pays one extra index). Closing the review
   removes it.
-- **Comments on a commit** are stored with tuicr's `commit_id` and drawn only with that commit;
-  range comments only with the range. `;t` lists both and jumps between views. They go to
+- **Comments on a commit** are stored with tuicr's `commit_id` and drawn only with that commit.
+  Comments on the whole range, and the MR's threads, also show in a commit's view when that
+  commit has the code they are about. `;t` lists both and jumps between views. They go to
   GitLab against that commit's diff.
 - **Comment text:** markdown, as far as review comments use it. Fenced code blocks are
   highlighted with treesitter (an untagged block or a GitLab ```` ```suggestion ```` takes the
@@ -197,7 +220,8 @@ Key names are the ones in `require("tuicr_review").config`.
   the commit, so when code moves it moves with it, and when its lines are changed or gone
   the thread is marked `outdated made on <commit>` and folded. `;m` shows it on the code it
   was made on (from a worktree at that commit; jj keeps rewritten commits, so this works
-  after `jj` edits too). GitLab threads use GitLab's own positions.
+  after `jj` edits too). GitLab and GitHub threads follow their code the same way from the
+  position the forge gives (GitHub's outdated ones stay where they were, marked).
 - **Versions:** `;v` shows what changed since an earlier version, limited to this review's
   files (so a rebase brings in only main's changes to them). `(` returns to the commits.
 - **Threads:** every `c` starts a thread, so a line can carry several. `a` replies inside the

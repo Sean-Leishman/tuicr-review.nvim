@@ -123,6 +123,18 @@ function M.for_head(root)
 	return nil, "No open MR has the checked-out commit as its head"
 end
 
+-- The same lookup in the background, for a review opened without naming its MR: cb(mr) only
+-- when there is one.
+function M.for_head_async(root, head, cb)
+	M.api_async(root, "GET", project(root) .. "/repository/commits/" .. head .. "/merge_requests", nil, function(list)
+		for _, mr in ipairs(list or {}) do
+			if mr.state == "opened" and mr.sha == head then
+				return cb((M.get(root, mr.iid)))
+			end
+		end
+	end)
+end
+
 -- Fetch refs/merge-requests/N/head from the target project (so MRs from forks work); the
 -- MR's base is an ancestor of it. Returns the running process: start it, then :wait().
 function M.fetch(root, iid)

@@ -87,8 +87,14 @@ function M.build(ctx)
 			t = by_draft[posted.draft_id]
 		end
 		if not t and is_agent(c.author) then
-			local here = at[key] or (not c.commit and at_spot[spot_key(c)])
-			t = here and here[#here]
+			local here = at[key] or (not c.commit and at_spot[spot_key(c)]) or {}
+			t = here[#here]
+			for i = #here, 1, -1 do -- the agent was sent the thread that is for it, not the MR/PR's
+				if not here[i].forge then
+					t = here[i]
+					break
+				end
+			end
 		end
 		if not t then
 			t = {
@@ -214,7 +220,7 @@ function M.lines(t, width, folded, opts)
 		table.insert(states, "on " .. (opts and opts.forge or "GitLab"))
 	elseif t.forge then
 		table.insert(states, "→ " .. (opts and opts.forge or "GitLab"))
-	else
+	elseif first.kind ~= "agent" then -- one the agent started is from it, not for it
 		table.insert(states, "→ agent")
 	end
 	if t.draft then

@@ -103,4 +103,10 @@ copy (tuicr 0.30, sessions by path) differs.
   R, `;S`; publishing where code moved; the real tuicr-popup prompt when installed.
 - [ ] A test of popup mode (`TUICR_UI=nvim tuicr-popup`, `:cq`, two reviews): needs tmux.
 - [x] Each thread is for the agent (`c`) or the MR/PR (`gc`), shown in its header; `;a` switches.
+- [x] UI audit of 2026-12-20: MR threads in commit views (following their code), `:Review` finds
+  the MR of the checked-out head, `;S` asks which Claude pane (this repo's checkouts first),
+  the panel counts what waits to be sent and published, `;l` picks a commit, `;t` reaches a
+  thread made on a commit range, `m` reaches a new reply in another view.
+- [ ] `C` and `;c` are always for the agent until `;a`; an unnamed `:Review` starts a new
+  session once its base moves (the second round of commits), leaving the earlier threads.
 - [ ] README: GitLab-only wording left (tagline, `R`, `<leader>cs`), "nothing makes jj snapshot".

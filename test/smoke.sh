@@ -30,7 +30,10 @@ mkdir -p "$tmp/bin"
 ln -s "$here/fake-glab" "$tmp/bin/glab"
 # tuicr-popup stand-in: records how it was called, prints a prompt
 printf '#!/bin/sh\necho "$@" >"$POPUP_ARGS"\necho prompt\n' >"$tmp/bin/tuicr-popup"
-chmod +x "$tmp/bin/tuicr-popup"
+# tmux stand-in: the panes in $TMUX_PANES, pastes logged
+printf '#!/bin/sh\ncase $1 in list-panes) cat "$TMUX_PANES" ;; display-message) echo "\\$0" ;; paste-buffer) echo "$@" >>"$TMUX_LOG" ;; esac\n' >"$tmp/bin/tmux"
+chmod +x "$tmp/bin/tuicr-popup" "$tmp/bin/tmux"
+export TMUX_PANES=$tmp/panes TMUX_LOG=$tmp/tmux.log
 export POPUP_ARGS=$tmp/popup.args
 export PATH=$tmp/bin:$PATH GLAB_LOG=$tmp/glab.log MR_BASE=$base MR_HEAD=$(git rev-parse HEAD)
 touch "$GLAB_LOG"

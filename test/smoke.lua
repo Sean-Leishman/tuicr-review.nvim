@@ -700,6 +700,52 @@ end) or ""
 check(posted:find('"new_line":' .. (x15 + 2), 1, true) ~= nil, "it is published where its code is now")
 vim.cmd("ReviewClose")
 
+vim.env.MR_FOR_HEAD = "1"
+vim.cmd("Review main")
+wait(function()
+	return panel_text():find("MR !7", 1, true) ~= nil and virt_text(vim.api.nvim_win_get_buf(wins().new)):find("Why 5?", 1, true) ~= nil
+end, ":Review on an MR's head finds the MR and draws its threads")
+local rbuf = vim.api.nvim_win_get_buf(wins().new)
+vim.api.nvim_set_current_win(wins().new)
+vim.api.nvim_win_set_cursor(0, { vim.fn.index(vim.api.nvim_buf_get_lines(rbuf, 0, -1, false), "local x5 = 50") + 1, 0 })
+vim.api.nvim_feedkeys("c", "x", false)
+type_comment("on the whole range")
+wait(function()
+	return virt_text(rbuf):find("on the whole range", 1, true) ~= nil
+end, "a comment on the whole range")
+vim.api.nvim_feedkeys(")", "x", false)
+wait(function()
+	local text = virt_text(vim.api.nvim_win_get_buf(wins().new))
+	return vim.api.nvim_win_get_buf(wins().new) ~= rbuf and text:find("Why 5?", 1, true) ~= nil and text:find("on the whole range", 1, true) ~= nil
+end, "it and the MR's threads show in a commit's view, on the code they are about")
+
+pick = "B: change x5"
+vim.api.nvim_feedkeys(";l", "x", false)
+check(panel_text():find("● %x+ B: change x5") ~= nil, ";l picks a commit from a list")
+
+-- Claude panes: one in another repo, one in a git worktree of this one, and a shell here.
+local other_wt = vim.fn.tempname()
+git_in_repo({ "worktree", "add", "-q", "--detach", other_wt })
+vim.fn.writefile({
+	"%1\tclaude\t$0\tmain:1.1\t" .. vim.fn.fnamemodify(repo, ":h") .. "\tother",
+	"%2\tclaude\t$1\twork:1.1\t" .. other_wt .. "\tfixing",
+	"%3\tzsh\t$0\tmain:1.2\t" .. repo .. "\tshell",
+}, vim.env.TMUX_PANES)
+vim.env.TMUX = "fake"
+local offered
+vim.ui.select = function(items, opts, cb)
+	offered = vim.tbl_map(opts.format_item, items)
+	cb(items[1])
+end
+vim.api.nvim_feedkeys(";S", "x", false)
+wait(function()
+	return vim.fn.filereadable(vim.env.TMUX_LOG) == 1
+end, ";S with several Claude panes asks which")
+check(offered[1]:find("this repo, another checkout", 1, true) and offered[2]:find("another repo", 1, true) and #offered == 3, "this repo's worktree first, the clipboard last")
+check(vim.fn.readfile(vim.env.TMUX_LOG)[1]:find("-t %2", 1, true) ~= nil, "and pastes into the one picked")
+vim.env.TMUX = nil
+vim.cmd("ReviewClose")
+
 say(failures == 0 and "all passed" or (failures .. " failed"))
 return failures
 end

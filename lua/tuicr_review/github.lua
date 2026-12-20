@@ -175,6 +175,18 @@ function M.for_head(root)
 	return nil, "No open PR has the checked-out commit as its head"
 end
 
+-- The same lookup in the background, for a review opened without naming its PR: cb(pr) only
+-- when there is one.
+function M.for_head_async(root, head, cb)
+	M.api_async(root, "GET", ("repos/%s/commits/%s/pulls"):format(repo(root), head), nil, function(list)
+		for _, pr in ipairs(list or {}) do
+			if pr.state == "open" and pr.head.sha == head then
+				return cb((M.get(root, pr.number)))
+			end
+		end
+	end)
+end
+
 -- refs/pull/N/head is on the base repo, so PRs from forks work.
 function M.fetch(root, number)
 	return vim.system(git.cmd(root, {

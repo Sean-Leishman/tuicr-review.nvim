@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Stands in for `glab api` in the smoke test: canned MR !7 replies, every call logged.
-# Env: GLAB_LOG (request log), MR_BASE / MR_HEAD (the MR's diff refs).
+# Env: GLAB_LOG (request log), MR_BASE / MR_HEAD (the MR's diff refs), MR_FOR_HEAD (set: the
+# checked-out commit is found to be the MR's head).
 set -euo pipefail
 [[ $1 == api ]] || { echo "fake glab: only api" >&2; exit 2; }
 shift
@@ -18,7 +19,7 @@ mr='{"iid":7,"project_id":1,"title":"Fix f","author":{"username":"alice"},"web_u
 case "$method $path" in
 	"GET user") echo '{"username":"me"}' ;;
 	"GET projects/:id/merge_requests/7") echo "$mr" ;;
-	"GET projects/:id/repository/commits/"*) echo "[$mr]" ;;
+	"GET projects/:id/repository/commits/"*) if [[ -n ${MR_FOR_HEAD:-} ]]; then echo "[$mr]"; else echo '[]'; fi ;;
 	"GET projects/1/merge_requests/7/discussions"*)
 		echo '[{"id":"d1","notes":[{"id":101,"body":"Why 5?","author":{"username":"bob"},"created_at":"2026-12-07T10:00:00Z","resolvable":true,"resolved":false,"position":{"new_path":"f.lua","new_line":6,"head_sha":"'$MR_HEAD'"}}]},
 		       {"id":"d2","notes":[{"id":102,"body":"Looks good overall","author":{"username":"bob"},"created_at":"2026-12-07T10:00:00Z","resolvable":true,"resolved":false}]}]' ;;
