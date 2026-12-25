@@ -318,7 +318,7 @@ function M.summary(t)
 	end
 	local flags = {}
 	if #t.notes > 1 then
-		table.insert(flags, (#t.notes - 1) .. "↳")
+		table.insert(flags, "+" .. (#t.notes - 1))
 	end
 	if t.resolved then
 		table.insert(flags, "resolved")

@@ -111,6 +111,13 @@ local fbuf = vim.api.nvim_win_get_buf(w.new)
 check(vim.api.nvim_buf_get_name(fbuf) == repo .. "/f.lua", "new side is the real file")
 check(vim.bo[fbuf].modifiable == false, "new side is read-only in the review window")
 check(vim.fn.maparg("c", "n", false, true).buffer == 1, "c is a review key there")
+local renamed = false
+vim.keymap.set("n", "grn", function()
+	renamed = true
+end)
+vim.api.nvim_feedkeys("grn", "x", false)
+check(not renamed, "grn does not start a rename, which would change only the other files")
+vim.keymap.del("n", "grn")
 vim.cmd("tabnew " .. repo .. "/f.lua")
 check(vim.bo[fbuf].modifiable == true, "same file is editable in another tab")
 check(vim.fn.maparg("c", "n", false, true).buffer ~= 1, "and c is plain c there")
@@ -560,12 +567,26 @@ for _, m in ipairs(vim.api.nvim_buf_get_extmarks(sbuf, ns, 0, -1, { details = tr
 			removed = true
 		end
 	end
-	if m[4].line_hl_group == "ReviewAdd" then
+	if m[4].hl_group == "ReviewAdd" then
 		added = true
 	end
 end
 check(removed and added, "removed lines drawn above their place, added lines marked")
 vim.api.nvim_set_current_win(w.old)
+vim.cmd("normal! zR")
+vim.fn.search("^local x5 = 50$", "w")
+vim.o.termguicolors = true -- the review's colours are gui ones
+vim.cmd("redraw!")
+local attrs -- of the 5 and the 0, found by their text: with no UI attached nvim knows no cursor position
+for r = 1, vim.o.lines do
+	local cells = vim.tbl_map(function(c)
+		return vim.fn.screenstring(r, c)
+	end, vim.fn.range(1, vim.o.columns))
+	local before = table.concat(cells):match("^(.*)local x5 = 50")
+	local col = before and vim.fn.strchars(before) + #"local x5 = 5"
+	attrs = col and { vim.fn.screenattr(r, col), vim.fn.screenattr(r, col + 1) } or attrs
+end
+check(attrs and attrs[1] ~= attrs[2], "on an added line, the changed characters stand out (5 -> 50)")
 vim.api.nvim_win_set_cursor(0, { 1, 0 })
 vim.api.nvim_feedkeys("]", "x", false)
 local row = vim.api.nvim_win_get_cursor(0)[1]
@@ -586,6 +607,108 @@ check(vim.api.nvim_buf_get_name(0):find("f.lua$") ~= nil, "k twice at the top go
 vim.api.nvim_feedkeys(";d", "x", false)
 check(wins().new ~= nil, ";d again: side by side")
 review.close()
+
+-- Every file in one buffer, and out of it to the file itself.
+vim.fn.mkdir(repo .. "/some/quite/long/directory", "p")
+vim.fn.writefile({ "return 0" }, repo .. "/some/quite/long/directory/first_name.lua")
+vim.fn.writefile({ "return 2" }, repo .. "/some/quite/long/directory/second_name.lua")
+vim.cmd("Review main")
+check(panel_text():find("‹first_name.lua", 1, true) and panel_text():find("‹second_name.lua", 1, true), "the panel cuts a long path from the left, so its files' names show")
+check(vim.fn.match(vim.split(panel_text(), "\n"), "[…▸→✓●]\\S") == -1, "no symbol that fonts draw two cells wide is up against a name")
+local panel = vim.api.nvim_win_get_buf(wins().panel)
+local added_row = vim.fn.match(vim.api.nvim_buf_get_lines(panel, 0, -1, false), "^ A .*first_name")
+check(added_row > 0 and vim.iter(vim.api.nvim_buf_get_extmarks(panel, ns, { added_row, 0 }, { added_row, -1 }, { details = true })):any(function(m)
+	return m[3] == 1 and m[4].hl_group == "ReviewStatusAdded"
+end), "the status letter is coloured on every row, not just the current file's")
+vim.api.nvim_set_current_win(wins().new)
+local at_x5 = vim.fn.search("^local x5 = 50$")
+vim.lsp.config("fake", {
+	filetypes = { "lua" },
+	cmd = function()
+		return {
+			request = function(_, _, cb)
+				cb(nil, { capabilities = {} })
+				return true, 1
+			end,
+			notify = function() return true end,
+			is_closing = function() return false end,
+			terminate = function() end,
+		}
+	end,
+})
+vim.lsp.enable("fake")
+local servers = #vim.lsp.get_clients()
+vim.api.nvim_feedkeys(";f", "x", false)
+wait(function()
+	return servers == 0 and #vim.lsp.get_clients() == 1
+end, "the all-files buffer starts the language server, before any LSP key")
+vim.lsp.enable("fake", false)
+local abuf = vim.api.nvim_get_current_buf()
+local function all_text()
+	return table.concat(vim.api.nvim_buf_get_lines(abuf, 0, -1, false), "\n")
+end
+check(all_text():find("f.lua\n.*local x5 = 5\nlocal x5 = 50\n.*\ng.lua\nreturn 1\n") ~= nil and wins().new == nil, ";f puts every file in one buffer, removed lines included")
+check(vim.api.nvim_get_current_line() == "local x5 = 50", "on the line you were on")
+local x5_row, gd_at = vim.fn.line("."), nil
+vim.keymap.set("n", "gd", function()
+	gd_at = { vim.api.nvim_buf_get_name(0), vim.fn.line("."), vim.fn.col(".") }
+end)
+vim.fn.cursor(x5_row, 7)
+vim.api.nvim_feedkeys("gd", "x", false)
+check(vim.deep_equal(gd_at, { repo .. "/f.lua", at_x5, 7 }), "gd is pressed in the file itself, at the same place")
+vim.api.nvim_feedkeys(vim.keycode("<C-o>"), "x", false)
+check(vim.api.nvim_get_current_buf() == abuf and vim.fn.line(".") == x5_row and wins().new == nil, "<C-o> comes back to it")
+vim.api.nvim_feedkeys("gd", "x", false)
+wait(function()
+	return vim.api.nvim_get_current_buf() == abuf and vim.fn.line(".") == x5_row
+end, "a key that finds nothing goes back by itself")
+vim.keymap.set("n", "K", function() end)
+vim.api.nvim_feedkeys("K", "x", false)
+vim.api.nvim_exec_autocmds("CursorMoved", {})
+local peeked = vim.api.nvim_buf_get_name(0) == repo .. "/f.lua"
+vim.api.nvim_feedkeys("k", "x", false)
+vim.api.nvim_exec_autocmds("CursorMoved", {})
+check(peeked and vim.api.nvim_get_current_buf() == abuf and vim.api.nvim_get_current_line() == "local x4 = 4", "K shows the file until you move, then goes back")
+vim.keymap.del("n", "K")
+vim.fn.cursor(x5_row, 7)
+vim.keymap.set("n", "gd", function()
+	vim.api.nvim_open_win(vim.api.nvim_create_buf(false, true), true, { relative = "editor", row = 1, col = 1, width = 9, height = 1 })
+end)
+vim.api.nvim_feedkeys("gd", "x", false)
+local under_popup = vim.api.nvim_win_get_buf(wins().new)
+vim.api.nvim_win_close(0, true)
+wait(function()
+	return vim.api.nvim_buf_get_name(under_popup) == repo .. "/f.lua" and vim.api.nvim_get_current_buf() == abuf and vim.fn.line(".") == x5_row
+end, "a popup closed without a pick goes back to the all-files buffer")
+vim.fn.cursor(x5_row - 1, 1)
+vim.api.nvim_feedkeys("gd", "x", false)
+check(vim.api.nvim_get_current_buf() == abuf and vim.fn.line(".") == x5_row - 1, "gd on a removed line stays where you are")
+vim.keymap.del("n", "gd")
+vim.api.nvim_feedkeys("c", "x", false)
+type_comment("on the removed line")
+wait(function()
+	local text = virt_text(abuf)
+	return text:find("on the removed line", 1, true) and vim.iter(session_json().files["f.lua"].line_comments["5"] or {}):any(function(c)
+		return c.content == "on the removed line" and c.side == "old"
+	end)
+end, "c on a removed line comments on the old side")
+local g_header = vim.fn.search("^g.lua$", "w")
+vim.api.nvim_feedkeys("[", "x", false)
+local before_g = vim.fn.line(".")
+vim.api.nvim_feedkeys("]", "x", false)
+check(before_g < g_header and vim.fn.line(".") == g_header + 1, "[ and ] walk the hunks across files")
+vim.fn.cursor(vim.fn.search("^return 1$", "w"), 1)
+sh("printf -- '-- zero\\n' | cat - f.lua > f.tmp && mv f.tmp f.lua")
+wait(function()
+	return all_text():find("-- zero", 1, true) ~= nil
+end, "an edit on disk shows there too")
+check(vim.api.nvim_get_current_line() == "return 1", "and the cursor stays on its line")
+vim.api.nvim_feedkeys(";f", "x", false)
+check(vim.api.nvim_buf_get_name(0) == repo .. "/g.lua" and wins().new ~= nil, ";f again opens the file at the cursor, side by side as before")
+vim.cmd.edit(repo .. "/f.lua") -- as gd does
+check(vim.wo[wins().new].diff and panel_text():find("▌M ✓ f.lua", 1, true) and vim.wo[wins().new].winbar:find("f.lua", 1, true), "a jump to another file of the review shows its diff and marks it in the panel")
+vim.cmd("ReviewClose")
+sh("git checkout -q f.lua && rm -r some")
 
 -- Keys no other check presses: thread jumps, file and review comments, folds, the threads
 -- pane, refresh, the call graph and a mermaid drawing.

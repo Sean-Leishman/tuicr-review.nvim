@@ -4,6 +4,8 @@ Code review in Neovim for agent-written diffs and GitLab merge requests.
 
 - **Real buffers:** the new side of every diff is a real file, so treesitter, LSP,
   go-to-definition, references and hover all work while you review.
+- **Or every file in one buffer** (`;f`), to scroll the whole change; `gd` there opens the real
+  file at that spot, and `<C-o>` comes back.
 - **tuicr's keys:** inside the review the diff windows are read-only and take tuicr's single
   keys (`c` comments, `}` next file, `m` next comment, ...). The file stays editable everywhere else.
 - **Who a comment is for:** each thread of yours is for the agent (`c`) or for the MR/PR
@@ -57,7 +59,7 @@ Backing out sends nothing and marks nothing sent. No tmux or no pane: the clipbo
    df28fecb C: add g    │                         │          │  ↳ Claude · just now · ai-generated
                         │                         │          │    Yes: it matches g.lua.
  Files 0/2 reviewed     │                         │          └─
- ▸M   f.lua 1           │      6 local x6 = 6     │      6 local x6 = 6
+ ▌M   f.lua 1           │      6 local x6 = 6     │      6 local x6 = 6
   A   g.lua             │        ╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱ │     11 local y1 = 1
 ```
 
@@ -65,7 +67,17 @@ The diff opens **stacked**, like tuicr's unified view: one window holding the re
 (so LSP works), each hunk's removed lines shown above their place as code on red with their
 old line numbers, added lines on green, and the changed part of a changed line stronger.
 Unchanged code folds away. `;d` switches to side by side (old | new) and back, as tuicr's
-`:diff` does; `setup({ layout = "side" })` makes that the default. A bar next to the code
+`:diff` does; `setup({ layout = "side" })` makes that the default.
+
+`;f` puts **every file in one buffer**, one under the other (`layout = "all"` opens that way),
+and again opens the file at the cursor. Removed lines are lines of their own there, so `c` on
+one comments on the old side; on a file's header it comments on the file. No server knows that
+buffer, so the LSP keys (`gd` `gD` `gi` `grr` `gri` `grt` `go` `gs` `gl` `gO` `K` `<C-]>`) open the file itself on
+the same line and are pressed there. You are back when they find nothing, when you close a popup
+(references in Telescope, say) without picking, and after `K` `gs` `gl` when you move. It shows no diagnostics, and colours only languages with a
+treesitter parser.
+
+A bar next to the code
 marks added (`▌` green) and removed (`▌` red) lines, after the number and any diagnostic
 signs, as in tuicr; next to it, a thread's author initial in their colour marks the line it
 hangs from, like GitLab's avatar.
@@ -96,6 +108,7 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `m` / `M` | Next / previous comment, on into the next file | `m` / `M` |
 | `]` / `[` | Next / previous hunk, on into the next / previous file | `]` / `[` |
 | `;d` | Stacked / side by side | `:diff` |
+| `;f` | Every file in one buffer / the file at the cursor | |
 | `}` / `{` | Next / previous file | `}` / `{` |
 | `j` / `k` | At the last / first line of a file, go on to the next / previous file | |
 | `)` / `(` | Next / previous commit; past the last comes the whole range | `)` / `(` |
@@ -116,9 +129,9 @@ Inside the review's windows (buffer-local, gone when you leave them). `?` shows 
 | `?` | Help: keys by section and the main commands (also `:ReviewHelp`) | `?` |
 
 `<C-w>h` / `<C-w>l` move between panes too. Vim motions, search and every LSP key (`gd`,
-`gr`, `K`, ...) work as usual; `]` and `[` are taken whole, so `]d`-style maps are not
+`grr`, `K`, ...) work as usual; `]` and `[` are taken whole, so `]d`-style maps are not
 available inside the review windows. Keys that would edit are blocked
-in the review windows; open the file in another tab to change it. In the panel, `<CR>` opens
+in the review windows, rename and code actions (`grn`, `gra`, `<F2>`-`<F4>`) included; open the file in another tab to change it. In the panel, `<CR>` opens
 the file, commit or general thread under the cursor.
 
 Outside a review, these global maps open one or act on the open one:
@@ -145,7 +158,7 @@ The comment box submits with `:w` or `<C-s>`; `q` cancels.
   lazy = false, -- `nvim +Review` from tuicr-popup needs the commands at startup
   config = function()
     require("tuicr_review").setup({
-      layout = "side",            -- open side by side ("stacked" is the default)
+      layout = "side",            -- or "all"; "stacked" is the default
       keys = { resolve = "X" },   -- change a review key; false turns one off
       leader = { send = false },  -- change or drop a global map; `leader = false` drops them all
     })

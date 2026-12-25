@@ -75,7 +75,7 @@ local function changed_rows(old, new)
 	return rows
 end
 
-local function load(path)
+function M.load(path)
 	local buf = vim.fn.bufadd(path)
 	vim.fn.bufload(buf)
 	if vim.bo[buf].filetype == "" then
@@ -87,7 +87,7 @@ end
 -- Nodes for one file: each innermost named function a changed row falls in, plus one
 -- "top level" node for changes outside every function.
 local function file_nodes(root, base, f, fi)
-	local buf = load(root .. "/" .. f.path)
+	local buf = M.load(root .. "/" .. f.path)
 	local new = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
 	local rows = changed_rows(git.show(root, base, f.old_path), new)
 	local ok, parser = pcall(vim.treesitter.get_parser, buf, nil, { error = false })
